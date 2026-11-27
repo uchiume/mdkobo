@@ -42,6 +42,7 @@ CMDKView::CMDKView()
 	, m_nWidth(0)
 	, m_nHeight(0)
 {
+	m_szFile[0] = _T('\0');
 }
 
 CMDKView::~CMDKView()
@@ -92,6 +93,16 @@ LRESULT CALLBACK CMDKView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 		break;
 	}
 	return ::DefWindowProc(hWnd, msg, wParam, lParam);
+}
+
+bool CMDKView::SetFileName(const TCHAR* pszName)
+{
+	errno_t err = _tcsncpy_s(m_szFile, _countof(m_szFile), pszName, _TRUNCATE);
+	if (err != 0)
+	{
+		return false;
+	}
+	return true;
 }
 
 bool CMDKView::Init(int nWidth, int nHeight)
@@ -326,6 +337,10 @@ bool CMDKView::InitVulkan()
 
 	MDKVulkanContext context = { m_physicalDevice, m_device, m_queue, m_commandPool, m_renderPass };
 	m_pScene = new CMDKScene();
+	if (m_szFile[0] != _T('\0'))
+	{
+		m_pScene->LoadglTF(m_szFile);
+	}
 	return m_pScene->Init(context, (int)m_extent.width, (int)m_extent.height);
 }
 

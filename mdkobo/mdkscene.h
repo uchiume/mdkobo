@@ -57,46 +57,91 @@ struct MDKVulkanContext
 	VkRenderPass renderPass;
 };
 
+// 表示するモデルの種類。SetModelVisible で表示を切り替える
+enum MDKModelType
+{
+	MDK_MODEL_RESOURCE = 0,		// リソースの立方体 (cube.txt + Cube.tga)
+	MDK_MODEL_GLTF,				// コマンドラインで指定した glTF
+	MDK_MODEL_COUNT
+};
+
+struct MDKBuffer
+{
+	VkBuffer buffer;
+	VkDeviceMemory memory;
+};
+
+struct MDKTexture
+{
+	VkImage image;
+	VkDeviceMemory memory;
+	VkImageView view;
+	VkDescriptorSet descriptorSet;		// SceneUniforms とこのテクスチャ
+};
+
+// vkCmdDrawIndexed 1 回分
+struct MDKDrawItem
+{
+	uint32_t nVertexBuffer;				// MDKModel::vertexBuffers のインデックス
+	uint32_t nFirstIndex;				// MDKModel::indexBuffer の中の位置
+	uint32_t nIndexCount;
+	uint32_t nTexture;					// CMDKScene::m_textures のインデックス
+	glm::mat4 Model;					// モデルの中での変換 (glTF ではノードのワールド行列)
+	glm::vec4 BaseColor;				// テクスチャの色に掛ける色
+};
+
+// 読み込んだモデル 1 つ分の GPU のデータ
+struct MDKModel
+{
+	bool bLoaded;
+	bool bVisible;
+	std::vector<MDKBuffer> vertexBuffers;	// 位置(3), 法線(3), UV(2)。glTF では頂点データごとに 1 つ
+	MDKBuffer indexBuffer;					// uint32。全 MDKDrawItem のインデックスを並べたもの
+	std::vector<MDKDrawItem> items;
+};
+
 class CMDKScene
 {
 public:
 	CMDKScene();
 	virtual ~CMDKScene();
 
+	bool LoadglTF(const TCHAR* pszName);
 	bool Init(const MDKVulkanContext& context, int nWidth, int nHeight);
 	void Draw(VkCommandBuffer commandBuffer, VkExtent2D extent);
 	void Term();
 	void SetViewProjection(const glm::mat4& View, const glm::mat4& Projection);
 
+	// 表示の切り替え。位置と大きさはモデルのデータのまま (重なってもよい)
+	bool IsModelLoaded(MDKModelType type) const;
+	bool IsModelVisible(MDKModelType type) const;
+	void SetModelVisible(MDKModelType type, bool bVisible);
+
 private:
 	MDKVulkanContext m_context;
 	VkDescriptorSetLayout m_descriptorSetLayout;
 	VkDescriptorPool m_descriptorPool;
-	VkDescriptorSet m_descriptorSet;
 	VkPipelineLayout m_pipelineLayout;
 	VkPipeline m_pipeline;
-	VkBuffer m_vertexBuffer;
-	VkDeviceMemory m_vertexMemory;
-	VkBuffer m_indexBuffer;
-	VkDeviceMemory m_indexMemory;
 	VkBuffer m_uniformBuffer;
 	VkDeviceMemory m_uniformMemory;
-	VkImage m_textureImage;
-	VkDeviceMemory m_textureMemory;
-	VkImageView m_textureView;
 	VkSampler m_sampler;
-	uint32_t m_nIndexCount;
-	glm::mat4 m_MVP;
-	glm::mat4 m_View;
-	glm::mat4 m_Model;
+	std::vector<MDKTexture> m_textures;		// 0 番は白 1x1 (テクスチャのないマテリアル用)
+	MDKModel m_models[MDK_MODEL_COUNT];
+	bool m_bglTFLoaded;
 
-	bool LoadTexture(int nResID);
-	bool LoadModel(int nResID);
+	bool CreateTexture(const unsigned char* pPixels, uint32_t nWidth, uint32_t nHeight, uint32_t* pnTexture);
+	bool LoadTexture(int nResID, uint32_t* pnTexture);
+	bool LoadResourceModel(int nObjResID, int nTgaResID, MDKModel* pModel);
+	bool LoadglTFModel(MDKModel* pModel);
+	bool CreateModelBuffers(const std::vector<std::vector<float>>& vertices, const std::vector<uint32_t>& indices, MDKModel* pModel);
+	void DestroyModel(MDKModel* pModel);
 	bool LoadShader(HINSTANCE hInst, int nResID, char** ppBuf);
 	bool LoadBinary(HINSTANCE hInst, int nResID, char** ppBuf, unsigned int* pnSize);
 	VkShaderModule CreateShaderModule(int nResID);
 	bool CreatePipeline(int nVertResID, int nFragResID);
-	bool CreateDescriptorSet();
+	bool CreateDescriptorPool();
+	bool AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescriptorSet);
 	bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, const void* pData, VkBuffer* pBuffer, VkDeviceMemory* pMemory);
 	uint32_t FindMemoryType(uint32_t nTypeBits, VkMemoryPropertyFlags properties);
 	VkCommandBuffer BeginOneTimeCommands();

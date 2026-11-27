@@ -15,6 +15,7 @@ public:
     CMDKView();
     virtual ~CMDKView();
 
+	bool SetFileName(const TCHAR* pszName);
 	bool Init(int nWidth, int nHeight);
 	void Draw();
 	static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -64,6 +65,7 @@ private:
 	VkImageView m_depthImageView;
 
 	CMDKScene* m_pScene;
+	TCHAR m_szFile[_MAX_PATH];	// 読み込む glTF ファイル (空なら読み込まない)
 
 	glm::mat4 m_ViewMatrix;
 	glm::mat4 m_ProjectionMatrix;

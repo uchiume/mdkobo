@@ -1,17 +1,25 @@
 # mdkobo
 
-A small Windows viewer that renders a textured 3D model (OBJ format) with Win32 and Vulkan.
+A small Windows viewer that renders 3D models with Win32 and Vulkan.
 
-The model, texture, and shaders are all embedded in the executable as resources, so no external files are needed at run time.
+It always shows a textured cube (OBJ format) that is embedded in the executable as a resource. If you pass a glTF file on the command line, it also shows that model in the same scene.
 
 ## Features
 
 - Plain Win32 API and Vulkan 1.0 (no framework)
-- Loads OBJ models, merges duplicate vertices, and draws them with an index buffer
-  - Supports triangle and quad faces (quads are split into two triangles)
-- Loads TGA textures (32-bit, uncompressed or RLE-compressed)
-- GLSL shaders are compiled to SPIR-V at build time and embedded as resources
-- Mouse controls to orbit the camera around the model and zoom in and out
+- Built-in cube model
+  - The model (OBJ), texture (TGA), and shaders are embedded in the executable as resources
+  - Loads OBJ models, merges duplicate vertices, and draws them with an index buffer (triangle and quad faces; quads are split into two triangles)
+  - Loads TGA textures (32-bit, uncompressed or RLE-compressed)
+- glTF 2.0 models (`.gltf` and `.glb`), loaded by the `mdkgltf` DLL with the [Microsoft glTF SDK](https://github.com/microsoft/glTF-SDK)
+  - Reads meshes (positions, normals, `TEXCOORD_0`, indices), materials, and the node hierarchy
+  - Triangle strips and fans are converted to triangle lists
+  - Vertex data shared by several primitives is read once and uploaded to the GPU once
+  - Each node is drawn with its world matrix, and each primitive with its material's base color
+- Both models use the same shaders and pipeline. The model matrix and base color are passed as push constants
+- Models are drawn at the positions and sizes stored in the model data (they may overlap)
+- GLSL shaders are compiled to SPIR-V at build time
+- Mouse controls to orbit the camera around the origin and zoom in and out
 - Handles window resizing and minimizing (the swapchain is recreated, and the aspect ratio follows the window)
 
 ## Requirements
@@ -26,20 +34,41 @@ The model, texture, and shaders are all embedded in the executable as resources,
 | Visual Studio 2022 | "Desktop development with C++" workload (toolset v143) |
 | [Vulkan SDK](https://vulkan.lunarg.com/) 1.4.357.0 | Expected at the default install path `C:\VulkanSDK\1.4.357.0` |
 | [GLM](https://github.com/g-truc/glm) | Placed in `thirdparty\glm` next to this repository (see below) |
+| [Microsoft glTF SDK](https://github.com/microsoft/glTF-SDK) | Placed in `glTF-SDK` next to this repository and built for x64 Debug and Release (see below) |
+| [CMake](https://cmake.org/) | Needed to build the glTF SDK |
 
 ### Directory layout
 
-GLM is not included in this repository. Put it in `thirdparty\glm`, next to the repository folder:
+GLM and the glTF SDK are not included in this repository. Put them next to the repository folder:
 
 ```
 any-folder\
 ├─ mdkobo\              <- this repository
 │   ├─ mdkobo.sln
-│   └─ mdkobo\
+│   ├─ mdkobo\
+│   └─ mdkgltf\
+├─ glTF-SDK\
+│   ├─ GLTFSDK\Inc\
+│   └─ Build\GLTFSDK\Debug\GLTFSDK.lib, Release\GLTFSDK.lib
 └─ thirdparty\
     └─ glm\
         └─ glm\glm.hpp
 ```
+
+### Building the glTF SDK
+
+Build the SDK into its `Build` folder with the Visual Studio 2022 generator, in both Debug and Release:
+
+```bat
+cd any-folder
+git clone https://github.com/microsoft/glTF-SDK.git
+cd glTF-SDK
+cmake -S . -B Build -G "Visual Studio 17 2022" -A x64
+cmake --build Build --config Debug --target GLTFSDK
+cmake --build Build --config Release --target GLTFSDK
+```
+
+### Changing the Vulkan SDK location
 
 If you installed a different version of the Vulkan SDK, or installed it somewhere else, change `VulkanSDKDir` in `mdkobo\mdkobo.vcxproj`:
 
@@ -51,7 +80,7 @@ If you installed a different version of the Vulkan SDK, or installed it somewher
 
 ## Building
 
-Open `mdkobo.sln` in Visual Studio and build the `Debug` or `Release` configuration for the `x64` platform.
+Open `mdkobo.sln` in Visual Studio and build the `Debug` or `Release` configuration for the `x64` platform. The solution builds `mdkgltf` first, because `mdkobo` depends on it.
 
 To build from the command line:
 
@@ -59,13 +88,25 @@ To build from the command line:
 msbuild mdkobo.sln /p:Configuration=Release /p:Platform=x64
 ```
 
-The executable is written to `x64\Debug\mdkobo.exe` or `x64\Release\mdkobo.exe`.
+The output is written to `x64\Debug\` or `x64\Release\`:
+
+| File | Contents |
+| --- | --- |
+| `mdkobo.exe` | The viewer |
+| `mdkgltf.dll` | glTF loader. Keep it in the same folder as `mdkobo.exe` |
 
 > The x86 (Win32) configurations are not supported.
 
 ## Running
 
-Run `mdkobo.exe` to show a textured cube. Close the window to exit.
+```bat
+mdkobo.exe [model.gltf | model.glb]
+```
+
+- Without an argument, only the built-in cube is shown.
+- With a glTF file, the glTF model is shown together with the cube. If the file cannot be loaded, only the cube is shown.
+
+Close the window to exit.
 
 ### Mouse controls
 
@@ -89,20 +130,25 @@ x64\Debug\mdkobo.exe
 
 | File | Contents |
 | --- | --- |
-| `mdkobo\mdkobo.cpp` | Entry point and message loop |
+| `mdkobo\mdkobo.cpp` | Entry point (takes the glTF file name from the command line) and message loop |
 | `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse controls, Vulkan device, swapchain, and frame rendering |
-| `mdkobo\mdkscene.cpp` / `.h` | `CMDKScene`: model and texture loading, pipeline, and scene drawing |
-| `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, model, texture, shaders) |
-| `mdkobo\res\scene.vert` / `scene.frag` | GLSL shaders (compiled to SPIR-V with `glslc` at build time) |
+| `mdkobo\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into GPU buffers, textures, pipeline, and drawing. Each model can be shown or hidden with `SetModelVisible` |
+| `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information, model, texture, shaders) |
+| `mdkobo\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time) |
 | `mdkobo\res\cube.txt` | Cube model (OBJ format, with a `.txt` extension) |
 | `mdkobo\res\Cube.tga` | Cube texture |
+| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF with the glTF SDK and returns materials, meshes, shared vertex data, and nodes as plain structures, so that `mdkobo` does not need to link the glTF SDK |
 
 ## Known limitations
 
+- glTF textures are not used yet. Materials use only the base color factor (metallic, roughness, emissive, and alpha are ignored).
+- glTF primitives without normals are drawn with ambient light only.
+- glTF points and lines are not drawn. Animations, skins, morph targets, and cameras are not supported.
+- There is no user interface yet to show or hide each model.
 - Texture mipmaps are not generated.
-- Indices are 16-bit, so models with more than 65,536 unique vertices are not displayed correctly.
-- The model, the initial camera position, and the light are fixed in the code and resources.
+- The built-in OBJ loader uses 16-bit indices, so OBJ models with more than 65,536 unique vertices are not displayed correctly.
+- The initial camera position and the light are fixed in the code.
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE). Some parts are based on code from [opengl-tutorial.org](https://www.opengl-tutorial.org/); see [LICENSE](LICENSE) for details.
+This project is licensed under the [MIT License](LICENSE). Some parts are based on code from [opengl-tutorial.org](https://www.opengl-tutorial.org/); see [LICENSE](LICENSE) for details. The Microsoft glTF SDK is used under the MIT License and is not included in this repository.

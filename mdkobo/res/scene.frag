@@ -12,10 +12,15 @@ layout(location = 0) out vec4 color;
 
 // Values that stay constant for the whole mesh.
 layout(binding = 0) uniform SceneUniforms {
-	mat4 MVP;
+	mat4 P;
 	mat4 V;
-	mat4 M;
 	vec3 LightPosition_worldspace;
+};
+
+// Values that change for each draw (model matrix and material color).
+layout(push_constant) uniform DrawConstants {
+	mat4 M;
+	vec4 BaseColor;
 };
 layout(binding = 1) uniform sampler2D myTextureSampler;
 
@@ -27,7 +32,7 @@ void main(){
 	float LightPower = 50.0f;
 	
 	// Material properties
-	vec3 MaterialDiffuseColor = texture( myTextureSampler, UV ).rgb;
+	vec3 MaterialDiffuseColor = texture( myTextureSampler, UV ).rgb * BaseColor.rgb;
 	vec3 MaterialAmbientColor = vec3(0.1,0.1,0.1) * MaterialDiffuseColor;
 	vec3 MaterialSpecularColor = vec3(0.3,0.3,0.3);
 

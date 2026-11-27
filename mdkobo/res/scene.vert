@@ -14,16 +14,21 @@ layout(location = 4) out vec3 LightDirection_cameraspace;
 
 // Values that stay constant for the whole mesh.
 layout(binding = 0) uniform SceneUniforms {
-	mat4 MVP;
+	mat4 P;
 	mat4 V;
-	mat4 M;
 	vec3 LightPosition_worldspace;
+};
+
+// Values that change for each draw (model matrix and material color).
+layout(push_constant) uniform DrawConstants {
+	mat4 M;
+	vec4 BaseColor;
 };
 
 void main(){
 
-	// Output position of the vertex, in clip space : MVP * position
-	gl_Position =  MVP * vec4(vertexPosition_modelspace,1);
+	// Output position of the vertex, in clip space : P * V * M * position
+	gl_Position =  P * V * M * vec4(vertexPosition_modelspace,1);
 	
 	// Position of the vertex, in worldspace : M * position
 	Position_worldspace = (M * vec4(vertexPosition_modelspace,1)).xyz;
@@ -33,12 +38,12 @@ void main(){
 	vec3 vertexPosition_cameraspace = ( V * M * vec4(vertexPosition_modelspace,1)).xyz;
 	EyeDirection_cameraspace = vec3(0,0,0) - vertexPosition_cameraspace;
 
-	// Vector that goes from the vertex to the light, in camera space. M is omitted because it's identity.
+	// Vector that goes from the vertex to the light, in camera space. M is omitted because the light is in world space.
 	vec3 LightPosition_cameraspace = ( V * vec4(LightPosition_worldspace,1)).xyz;
 	LightDirection_cameraspace = LightPosition_cameraspace + EyeDirection_cameraspace;
 	
 	// Normal of the the vertex, in camera space
-	Normal_cameraspace = ( V * M * vec4(vertexNormal_modelspace,0)).xyz; // Only correct if ModelMatrix does not scale the model ! Use its inverse transpose if not.
+	Normal_cameraspace = mat3(V) * (transpose(inverse(mat3(M))) * vertexNormal_modelspace); // Inverse transpose, so that non-uniform scale (glTF nodes) is handled.
 	
 	// UV of the vertex. No special space for this one.
 	UV = vertexUV;

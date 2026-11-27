@@ -42,3 +42,5 @@ own licenses:
 
   - GLM (https://github.com/g-truc/glm) - The Happy Bunny License or MIT License
   - Vulkan SDK headers and loader (https://vulkan.lunarg.com/) - Apache License 2.0
+  - Microsoft glTF SDK (https://github.com/microsoft/glTF-SDK) - MIT License
+    (linked into mdkgltf.dll)

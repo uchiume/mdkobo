@@ -7,6 +7,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <windowsx.h>
 #include <algorithm>
+#include <stdio.h>
 
 CMDKView::CMDKView()
 	: m_hWnd(NULL)
@@ -39,6 +40,11 @@ CMDKView::CMDKView()
 	, m_fMouseSpeed(0.002f)
 	, m_dPrevX(0.0)
 	, m_dPrevY(0.0)
+	, m_freq()
+	, m_fpsStart()
+	, m_nFrames(0)
+	, m_bVSync(true)
+	, m_presentMode(VK_PRESENT_MODE_FIFO_KHR)
 	, m_nWidth(0)
 	, m_nHeight(0)
 {
@@ -85,6 +91,12 @@ LRESULT CALLBACK CMDKView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 	case WM_LBUTTONUP:
 		thisPtr->OnLButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
 		::ReleaseCapture();
+		break;
+	case WM_KEYDOWN:
+		if (wParam == 'V' && !(lParam & 0x40000000))	// 押しっぱなしの自動リピートは無視する
+		{
+			thisPtr->ToggleVSync();
+		}
 		break;
 	case WM_MOUSEWHEEL:
 		thisPtr->OnMouseWheel(GET_WHEEL_DELTA_WPARAM(wParam));
@@ -149,6 +161,9 @@ bool CMDKView::Init(int nWidth, int nHeight)
 	}
 
 	::ShowWindow(m_hWnd, SW_SHOW);
+
+	::QueryPerformanceFrequency(&m_freq);
+	ResetFrameRate();
 
 	return true;
 }
@@ -420,7 +435,8 @@ bool CMDKView::CreateSwapchain()
 	swapchainInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	swapchainInfo.preTransform = caps.currentTransform;
 	swapchainInfo.compositeAlpha = compositeAlpha;
-	swapchainInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+	m_presentMode = ChoosePresentMode();
+	swapchainInfo.presentMode = m_presentMode;
 	swapchainInfo.clipped = VK_TRUE;
 	if (vkCreateSwapchainKHR(m_device, &swapchainInfo, NULL, &m_swapchain) != VK_SUCCESS)
 	{
@@ -583,6 +599,7 @@ void CMDKView::Draw()
 		RecreateSwapchain();
 		if (m_swapchain == VK_NULL_HANDLE)
 		{
+			ResetFrameRate();	// 最小化中の時間は計測に入れない
 			return;	// 最小化中
 		}
 	}
@@ -652,6 +669,81 @@ void CMDKView::Draw()
 	if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
 	{
 		RecreateSwapchain();
+	}
+
+	UpdateFrameRate();
+}
+
+// 垂直同期 ON : FIFO (必ず使える)
+// 垂直同期 OFF : MAILBOX (ティアリングなし) > IMMEDIATE (ティアリングあり) > FIFO の順に、使えるものを選ぶ
+VkPresentModeKHR CMDKView::ChoosePresentMode()
+{
+	if (m_bVSync)
+	{
+		return VK_PRESENT_MODE_FIFO_KHR;
+	}
+
+	uint32_t nCount = 0;
+	vkGetPhysicalDeviceSurfacePresentModesKHR(m_physicalDevice, m_surface, &nCount, NULL);
+	std::vector<VkPresentModeKHR> modes(nCount);
+	vkGetPhysicalDeviceSurfacePresentModesKHR(m_physicalDevice, m_surface, &nCount, modes.data());
+
+	const VkPresentModeKHR preferred[] = { VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR };
+	for (VkPresentModeKHR mode : preferred)
+	{
+		if (std::find(modes.begin(), modes.end(), mode) != modes.end())
+		{
+			return mode;
+		}
+	}
+	return VK_PRESENT_MODE_FIFO_KHR;
+}
+
+void CMDKView::ToggleVSync()
+{
+	m_bVSync = !m_bVSync;
+	if (m_device != VK_NULL_HANDLE && m_swapchain != VK_NULL_HANDLE)
+	{
+		RecreateSwapchain();	// 表示モードはスワップチェーンを作るときに決まる
+	}
+	ResetFrameRate();
+}
+
+void CMDKView::ResetFrameRate()
+{
+	::QueryPerformanceCounter(&m_fpsStart);
+	m_nFrames = 0;
+}
+
+// 表示したフレームを数え、0.5 秒ごとに平均のフレームレートとフレーム時間をタイトルバーに出す
+void CMDKView::UpdateFrameRate()
+{
+	if (m_freq.QuadPart == 0)
+	{
+		return;
+	}
+
+	LARGE_INTEGER now;
+	::QueryPerformanceCounter(&now);
+	m_nFrames++;
+	double dElapsed = (double)(now.QuadPart - m_fpsStart.QuadPart) / (double)m_freq.QuadPart;
+	if (dElapsed >= 0.5)
+	{
+		const TCHAR* pszMode = _T("FIFO");
+		if (m_presentMode == VK_PRESENT_MODE_MAILBOX_KHR)
+		{
+			pszMode = _T("MAILBOX");
+		}
+		else if (m_presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR)
+		{
+			pszMode = _T("IMMEDIATE");
+		}
+		TCHAR szTitle[128];
+		_stprintf_s(szTitle, _countof(szTitle), _T("MDKOBO - %.1f fps (%.2f ms) - VSync %s (%s)"),
+			m_nFrames / dElapsed, dElapsed * 1000.0 / m_nFrames, m_bVSync ? _T("ON") : _T("OFF"), pszMode);
+		::SetWindowText(m_hWnd, szTitle);
+		m_nFrames = 0;
+		m_fpsStart = now;
 	}
 }
 

@@ -27,6 +27,10 @@ private:
 	void DestroySwapchain();
 	void RecreateSwapchain();
 	uint32_t FindMemoryType(uint32_t nTypeBits, VkMemoryPropertyFlags properties);
+	void UpdateFrameRate();
+	void ResetFrameRate();
+	VkPresentModeKHR ChoosePresentMode();
+	void ToggleVSync();
 
 	// マウスによるビュー操作 (Tutorial10 の controls.cpp から移植)
 	void InitializeVP();
@@ -76,6 +80,15 @@ private:
 	float m_fMouseSpeed;
 	double m_dPrevX;
 	double m_dPrevY;
+
+	// フレームレートの計測 (0.5 秒ごとにタイトルバーに表示する)
+	LARGE_INTEGER m_freq;
+	LARGE_INTEGER m_fpsStart;
+	int m_nFrames;
+
+	// 垂直同期 (V キーで切り替える)。OFF のときは MAILBOX、なければ IMMEDIATE を使う
+	bool m_bVSync;
+	VkPresentModeKHR m_presentMode;		// 今のスワップチェーンで使っている表示モード
 
 	int m_nWidth;
 	int m_nHeight;

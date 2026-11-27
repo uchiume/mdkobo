@@ -20,6 +20,7 @@ It always shows a textured cube (OBJ format) that is embedded in the executable 
 - Models are drawn at the positions and sizes stored in the model data (they may overlap)
 - GLSL shaders are compiled to SPIR-V at build time
 - Mouse controls to orbit the camera around the origin and zoom in and out
+- Frame rate display in the title bar, and a key to turn vertical sync on or off
 - Handles window resizing and minimizing (the swapchain is recreated, and the aspect ratio follows the window)
 
 ## Requirements
@@ -108,12 +109,24 @@ mdkobo.exe [model.gltf | model.glb]
 
 Close the window to exit.
 
-### Mouse controls
+### Mouse and keyboard controls
 
 | Action | Effect |
 | --- | --- |
 | Drag with the left button | Orbit the camera around the origin |
 | Mouse wheel | Move the camera closer to or farther from the origin (the field of view stays at 45°) |
+| `V` key | Turn vertical sync on or off (on at startup) |
+
+### Frame rate
+
+The title bar shows the frame rate and the frame time, averaged every 0.5 seconds, together with the vertical sync state and the present mode in use. For example:
+
+```
+MDKOBO - 60.0 fps (16.68 ms) - VSync ON (FIFO)
+```
+
+- With vertical sync on, the swapchain uses `FIFO`, so the frame rate is limited to the display's refresh rate.
+- With vertical sync off, the swapchain uses `MAILBOX` if available, otherwise `IMMEDIATE` (which may show tearing), so the frame rate shows how fast the scene can be drawn. The CPU and GPU then run at full load, so turn vertical sync back on when you finish measuring.
 
 ### Using the Vulkan validation layer
 
@@ -131,7 +144,7 @@ x64\Debug\mdkobo.exe
 | File | Contents |
 | --- | --- |
 | `mdkobo\mdkobo.cpp` | Entry point (takes the glTF file name from the command line) and message loop |
-| `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse controls, Vulkan device, swapchain, and frame rendering |
+| `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls, Vulkan device, swapchain (with vertical sync switching), frame rendering, and frame rate display |
 | `mdkobo\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into GPU buffers, textures, pipeline, and drawing. Each model can be shown or hidden with `SetModelVisible` |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information, model, texture, shaders) |
 | `mdkobo\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time) |

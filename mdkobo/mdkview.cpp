@@ -36,6 +36,7 @@ CMDKView::CMDKView()
 	, m_fHorizontalAngle(atan2f(-4.0f, 3.0f))
 	, m_fVerticalAngle(asinf(-3.0f / sqrtf(34.0f)))
 	, m_fDistance(sqrtf(34.0f))
+	, m_target(0.0f, 0.0f, 0.0f)
 	, m_fInitialFoV(45.0f)
 	, m_fMouseSpeed(0.002f)
 	, m_dPrevX(0.0)
@@ -49,6 +50,7 @@ CMDKView::CMDKView()
 	, m_nHeight(0)
 {
 	m_szFile[0] = _T('\0');
+	m_nMode = 1;
 }
 
 CMDKView::~CMDKView()
@@ -90,7 +92,21 @@ LRESULT CALLBACK CMDKView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 		break;
 	case WM_LBUTTONUP:
 		thisPtr->OnLButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-		::ReleaseCapture();
+		// もう一方のボタンでドラッグ中ならキャプチャを続ける (wParam は離した後に押されているボタン)
+		if (!(wParam & (MK_LBUTTON | MK_MBUTTON)))
+		{
+			::ReleaseCapture();
+		}
+		break;
+	case WM_MBUTTONDOWN:
+		::SetCapture(hWnd);
+		thisPtr->OnMButtonDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+		break;
+	case WM_MBUTTONUP:
+		if (!(wParam & (MK_LBUTTON | MK_MBUTTON)))
+		{
+			::ReleaseCapture();
+		}
 		break;
 	case WM_KEYDOWN:
 		if (wParam == 'V' && !(lParam & 0x40000000))	// 押しっぱなしの自動リピートは無視する
@@ -356,7 +372,14 @@ bool CMDKView::InitVulkan()
 	{
 		m_pScene->LoadglTF(m_szFile);
 	}
-	return m_pScene->Init(context, (int)m_extent.width, (int)m_extent.height);
+	if (!m_pScene->Init(context, (int)m_extent.width, (int)m_extent.height))
+	{
+		return false;
+	}
+
+	// 立方体はモードに関係なく読み込み、モード 0 では表示だけ OFF にする
+	m_pScene->SetModelVisible(MDK_MODEL_RESOURCE, m_nMode != 0);
+	return true;
 }
 
 void CMDKView::TermVulkan()
@@ -779,9 +802,8 @@ void CMDKView::InitializeVP()
 	// Up vector
 	glm::vec3 up = glm::cross(right, direction);
 
-	glm::vec3 target = glm::vec3(0, 0, 0);
 	glm::vec3 dist = direction * m_fDistance;
-	m_ViewMatrix = glm::lookAt(target - dist, target, up);
+	m_ViewMatrix = glm::lookAt(m_target - dist, m_target, up);
 }
 
 void CMDKView::OnLButtonDown(int pixelX, int pixelY)
@@ -796,6 +818,41 @@ void CMDKView::OnMouseMove(int pixelX, int pixelY, DWORD flags)
 	{
 		computeMatricesFromInputs(pixelX, pixelY);
 	}
+	else if (flags & MK_MBUTTON)
+	{
+		PanFromInputs(pixelX, pixelY);
+	}
+}
+
+void CMDKView::OnMButtonDown(int pixelX, int pixelY)
+{
+	m_dPrevX = (double)pixelX;
+	m_dPrevY = (double)pixelY;
+}
+
+// 注視点を画面の左右・上下方向に動かす。注視点の位置にあるものがマウスと一緒に動くように、
+// 1 ピクセルあたりの移動量を 注視点の距離での画面の高さ / ウィンドウの高さ にする
+void CMDKView::PanFromInputs(int pixelX, int pixelY)
+{
+	if (m_extent.height == 0)
+	{
+		return;
+	}
+
+	float fWorldPerPixel = 2.0f * m_fDistance * tanf(glm::radians(m_fInitialFoV) * 0.5f) / (float)m_extent.height;
+	float dx = (float)(pixelX - m_dPrevX) * fWorldPerPixel;
+	float dy = (float)(pixelY - m_dPrevY) * fWorldPerPixel;
+
+	// ビュー行列の 1 行目と 2 行目が、ワールド座標での画面の右方向と上方向
+	glm::vec3 right(m_ViewMatrix[0][0], m_ViewMatrix[1][0], m_ViewMatrix[2][0]);
+	glm::vec3 up(m_ViewMatrix[0][1], m_ViewMatrix[1][1], m_ViewMatrix[2][1]);
+
+	// 右にドラッグすると物が右に動く (注視点は左に動く)。画面の Y は下向き
+	m_target += -right * dx + up * dy;
+	InitializeVP();
+
+	m_dPrevX = pixelX;
+	m_dPrevY = pixelY;
 }
 
 void CMDKView::OnLButtonUp(int pixelX, int pixelY)

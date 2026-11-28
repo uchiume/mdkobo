@@ -2,7 +2,7 @@
 
 A small Windows viewer that renders 3D models with Win32 and Vulkan.
 
-It always shows a textured cube (OBJ format) that is embedded in the executable as a resource. If you pass a glTF file on the command line, it also shows that model in the same scene.
+It shows a textured cube (OBJ format) that is embedded in the executable as a resource. If you pass a glTF file on the command line, it also shows that model in the same scene. A mode argument hides the built-in cube so that only the glTF model is shown.
 
 ## Features
 
@@ -19,7 +19,7 @@ It always shows a textured cube (OBJ format) that is embedded in the executable 
 - Both models use the same shaders and pipeline. The model matrix and base color are passed as push constants
 - Models are drawn at the positions and sizes stored in the model data (they may overlap)
 - GLSL shaders are compiled to SPIR-V at build time
-- Mouse controls to orbit the camera around the origin and zoom in and out
+- Mouse controls to orbit the camera around a target point, move (pan) the target point, and zoom in and out
 - Frame rate display in the title bar, and a key to turn vertical sync on or off
 - Handles window resizing and minimizing (the swapchain is recreated, and the aspect ratio follows the window)
 
@@ -101,11 +101,23 @@ The output is written to `x64\Debug\` or `x64\Release\`:
 ## Running
 
 ```bat
-mdkobo.exe [model.gltf | model.glb]
+mdkobo.exe [mode] [model.gltf | model.glb]
 ```
 
-- Without an argument, only the built-in cube is shown.
-- With a glTF file, the glTF model is shown together with the cube. If the file cannot be loaded, only the cube is shown.
+| Argument | Meaning |
+| --- | --- |
+| `mode` | `0`: do not show the built-in cube (it is still loaded; only its display is turned off)<br>Other values: show the built-in cube (default when omitted is `1`) |
+| `model.gltf` / `model.glb` | glTF model to show. If it is omitted or cannot be loaded, no glTF model is shown |
+
+Examples:
+
+```bat
+mdkobo.exe                       :: built-in cube only
+mdkobo.exe 1 model.gltf          :: built-in cube and the glTF model
+mdkobo.exe 0 model.gltf          :: the glTF model only
+```
+
+The glTF file is the second argument, so pass a mode before it.
 
 Close the window to exit.
 
@@ -113,8 +125,9 @@ Close the window to exit.
 
 | Action | Effect |
 | --- | --- |
-| Drag with the left button | Orbit the camera around the origin |
-| Mouse wheel | Move the camera closer to or farther from the origin (the field of view stays at 45°) |
+| Drag with the left button | Orbit the camera around the target point (the origin at startup) |
+| Drag with the middle button | Move the target point across the screen (pan). The point under the cursor follows the cursor |
+| Mouse wheel | Move the camera closer to or farther from the target point (the field of view stays at 45°) |
 | `V` key | Turn vertical sync on or off (on at startup) |
 
 ### Frame rate
@@ -143,7 +156,7 @@ x64\Debug\mdkobo.exe
 
 | File | Contents |
 | --- | --- |
-| `mdkobo\mdkobo.cpp` | Entry point (takes the glTF file name from the command line) and message loop |
+| `mdkobo\mdkobo.cpp` | Entry point (takes the mode and the glTF file name from the command line) and message loop |
 | `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls, Vulkan device, swapchain (with vertical sync switching), frame rendering, and frame rate display |
 | `mdkobo\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into GPU buffers, textures, pipeline, and drawing. Each model can be shown or hidden with `SetModelVisible` |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information, model, texture, shaders) |
@@ -157,7 +170,7 @@ x64\Debug\mdkobo.exe
 - glTF textures are not used yet. Materials use only the base color factor (metallic, roughness, emissive, and alpha are ignored).
 - glTF primitives without normals are drawn with ambient light only.
 - glTF points and lines are not drawn. Animations, skins, morph targets, and cameras are not supported.
-- There is no user interface yet to show or hide each model.
+- Models can be shown or hidden only at startup (with the mode argument). There is no key or menu to switch them while running.
 - Texture mipmaps are not generated.
 - The built-in OBJ loader uses 16-bit indices, so OBJ models with more than 65,536 unique vertices are not displayed correctly.
 - The initial camera position and the light are fixed in the code.

@@ -16,6 +16,8 @@ public:
     virtual ~CMDKView();
 
 	bool SetFileName(const TCHAR* pszName);
+	// 0 : リソースの立方体を表示しない、0 以外 : 立方体も表示する。Init の前に設定する
+	void SetMode(int nMode) { m_nMode = nMode; }
 	bool Init(int nWidth, int nHeight);
 	void Draw();
 	static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -37,7 +39,9 @@ private:
 	void OnLButtonDown(int pixelX, int pixelY);
 	void OnMouseMove(int pixelX, int pixelY, DWORD flags);
 	void OnLButtonUp(int pixelX, int pixelY);
+	void OnMButtonDown(int pixelX, int pixelY);
 	void OnMouseWheel(int nDelta);
+	void PanFromInputs(int pixelX, int pixelY);
 	void computeMatricesFromInputs(int pixelX, int pixelY);
 	glm::mat4 getViewMatrix();
 	glm::mat4 getProjectionMatrix();
@@ -70,12 +74,14 @@ private:
 
 	CMDKScene* m_pScene;
 	TCHAR m_szFile[_MAX_PATH];	// 読み込む glTF ファイル (空なら読み込まない)
+	int m_nMode;
 
 	glm::mat4 m_ViewMatrix;
 	glm::mat4 m_ProjectionMatrix;
 	float m_fHorizontalAngle;
 	float m_fVerticalAngle;
 	float m_fDistance;			// 視点から注視点までの距離
+	glm::vec3 m_target;			// 注視点 (中ボタンドラッグで移動する)
 	float m_fInitialFoV;		// Initial Field of View
 	float m_fMouseSpeed;
 	double m_dPrevX;

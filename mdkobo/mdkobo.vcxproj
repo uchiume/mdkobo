@@ -170,6 +170,16 @@
     <None Include="res\Cube.tga" />
   </ItemGroup>
   <ItemGroup>
+    <CustomBuild Include="res\cull.comp">
+      <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
+      <Message>Compiling shader %(Filename)%(Extension)</Message>
+      <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
+    </CustomBuild>
+    <CustomBuild Include="res\depthreduce.comp">
+      <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
+      <Message>Compiling shader %(Filename)%(Extension)</Message>
+      <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
+    </CustomBuild>
     <CustomBuild Include="res\scene.frag">
       <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
       <Message>Compiling shader %(Filename)%(Extension)</Message>

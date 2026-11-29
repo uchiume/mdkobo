@@ -47,14 +47,17 @@ struct PackedVertex
 	}
 };
 
-// CMDKView が作成した Vulkan のオブジェクト
+// CMDKView が作成した Vulkan のオブジェクトと、デバイスで使える機能
 struct MDKVulkanContext
 {
 	VkPhysicalDevice physicalDevice;
 	VkDevice device;
 	VkQueue queue;
 	VkCommandPool commandPool;
-	VkRenderPass renderPass;
+	VkRenderPass renderPass;			// グラフィックスパイプラインを作るためのレンダーパス (early / late の両方と互換)
+	bool bMultiDrawIndirect;			// 1 回の vkCmdDrawIndexedIndirect で複数の描画ができる
+	uint32_t nMaxDrawIndirectCount;		// 1 回の vkCmdDrawIndexedIndirect で描ける数
+	bool bSamplerMinMax;				// MAX リダクションのサンプラーが使える (オクルージョンカリングに必要)
 };
 
 // 表示するモデルの種類。SetModelVisible で表示を切り替える
@@ -63,6 +66,14 @@ enum MDKModelType
 	MDK_MODEL_RESOURCE = 0,		// リソースの立方体 (cube.txt + Cube.tga)
 	MDK_MODEL_GLTF,				// コマンドラインで指定した glTF
 	MDK_MODEL_COUNT
+};
+
+// 1 フレームの描画は 2 パスに分かれる
+enum MDKRenderPass
+{
+	MDK_PASS_EARLY = 0,			// 前のフレームで見えていた物体を描く
+	MDK_PASS_LATE,				// 深度ピラミッドで判定して、新しく見えるようになった物体を描く
+	MDK_PASS_COUNT
 };
 
 struct MDKBuffer
@@ -76,28 +87,45 @@ struct MDKTexture
 	VkImage image;
 	VkDeviceMemory memory;
 	VkImageView view;
-	VkDescriptorSet descriptorSet;		// SceneUniforms とこのテクスチャ
+	VkDescriptorSet descriptorSet;		// SceneUniforms、このテクスチャ、物体データ
 };
 
-// vkCmdDrawIndexed 1 回分
+// 描画の単位 1 つ (= GPU の物体 1 つ = 間接描画コマンド 1 つ)
 struct MDKDrawItem
 {
-	uint32_t nVertexBuffer;				// MDKModel::vertexBuffers のインデックス
-	uint32_t nFirstIndex;				// MDKModel::indexBuffer の中の位置
+	int32_t nVertexOffset;				// 共通の頂点バッファの中での開始位置 (頂点の数)
+	uint32_t nFirstIndex;				// 共通のインデックスバッファの中での開始位置
 	uint32_t nIndexCount;
 	uint32_t nTexture;					// CMDKScene::m_textures のインデックス
 	glm::mat4 Model;					// モデルの中での変換 (glTF ではノードのワールド行列)
 	glm::vec4 BaseColor;				// テクスチャの色に掛ける色
+	glm::vec4 Sphere;					// ワールド座標での境界球 (xyz = 中心, w = 半径)。カリングに使う
 };
 
-// 読み込んだモデル 1 つ分の GPU のデータ
+// 読み込んだモデル 1 つ分
 struct MDKModel
 {
 	bool bLoaded;
 	bool bVisible;
-	std::vector<MDKBuffer> vertexBuffers;	// 位置(3), 法線(3), UV(2)。glTF では頂点データごとに 1 つ
-	MDKBuffer indexBuffer;					// uint32。全 MDKDrawItem のインデックスを並べたもの
 	std::vector<MDKDrawItem> items;
+};
+
+// テクスチャごとにまとめた描画単位の範囲 (テクスチャごとに vkCmdDrawIndexedIndirect を呼ぶ)
+struct MDKBatch
+{
+	uint32_t nTexture;
+	uint32_t nFirstObject;
+	uint32_t nObjectCount;
+};
+
+// カリングの結果 (前のフレームの値)
+struct MDKCullStats
+{
+	uint32_t nObjects;					// 物体の数
+	uint32_t nDrawnEarly;				// early パスで描いた数
+	uint32_t nDrawnLate;				// late パスで描いた数
+	uint32_t nOccluded;					// 隠れていて描かなかった数
+	uint32_t nTriangles;				// 描いた三角形の数
 };
 
 class CMDKScene
@@ -108,9 +136,27 @@ public:
 
 	bool LoadglTF(const TCHAR* pszName);
 	bool Init(const MDKVulkanContext& context, int nWidth, int nHeight);
-	void Draw(VkCommandBuffer commandBuffer, VkExtent2D extent);
 	void Term();
 	void SetViewProjection(const glm::mat4& View, const glm::mat4& Projection);
+
+	// 深度バッファ (スワップチェーンを作り直すたびに設定する)。深度ピラミッドを作り直す
+	bool SetDepthTarget(VkImage depthImage, VkImageView depthView, VkExtent2D extent);
+	void ReleaseDepthTarget();
+
+	// 1 フレームの記録 : BeginFrame → Cull(EARLY) → [early のレンダーパス] Draw(EARLY)
+	//                   → BuildDepthPyramid → Cull(LATE) → [late のレンダーパス] Draw(LATE)
+	void BeginFrame(VkCommandBuffer commandBuffer);
+	void Cull(VkCommandBuffer commandBuffer, MDKRenderPass pass);
+	void Draw(VkCommandBuffer commandBuffer, VkExtent2D extent, MDKRenderPass pass);
+	void BuildDepthPyramid(VkCommandBuffer commandBuffer);
+
+	// フェンスを待った後 (BeginFrame の前) に呼ぶと、前のフレームの結果が得られる
+	void GetCullStats(MDKCullStats* pStats) const;
+
+	// オクルージョンカリングの ON / OFF (OFF のときは表示中のモデルをすべて描く)
+	bool IsOcclusionCullingSupported() const;
+	bool IsOcclusionCullingEnabled() const;
+	void SetOcclusionCulling(bool bEnable);
 
 	// 表示の切り替え。位置と大きさはモデルのデータのまま (重なってもよい)
 	bool IsModelLoaded(MDKModelType type) const;
@@ -129,13 +175,59 @@ private:
 	std::vector<MDKTexture> m_textures;		// 0 番は白 1x1 (テクスチャのないマテリアル用)
 	MDKModel m_models[MDK_MODEL_COUNT];
 	bool m_bglTFLoaded;
+	glm::mat4 m_View;
+	glm::mat4 m_Projection;
+
+	// 全モデルの頂点 (位置(3), 法線(3), UV(2)) とインデックス。GPU に転送したら捨てる
+	std::vector<float> m_vertexData;
+	std::vector<uint32_t> m_indexData;
+
+	// GPU 主導の描画のためのバッファ
+	MDKBuffer m_vertexBuffer;
+	MDKBuffer m_indexBuffer;
+	MDKBuffer m_objectBuffer;					// 物体ごとのデータ (GPUObject)
+	MDKBuffer m_indirectBuffers[MDK_PASS_COUNT];	// パスごとの間接描画コマンド (物体ごとに 1 つ)
+	MDKBuffer m_visibilityBuffer;				// 前のフレームで見えていたか (物体ごとに uint)
+	MDKBuffer m_statsBuffer;					// カリングの統計 (CPU から読む)
+	void* m_pStats;
+	std::vector<MDKBatch> m_batches;
+	uint32_t m_nObjectCount;
+	bool m_bOcclusion;
+
+	// カリング (compute)
+	VkDescriptorSetLayout m_cullSetLayout;
+	VkPipelineLayout m_cullPipelineLayout;
+	VkPipeline m_cullPipeline;
+	VkDescriptorSet m_cullSets[MDK_PASS_COUNT];
+
+	// 深度ピラミッド (compute)
+	VkDescriptorSetLayout m_reduceSetLayout;
+	VkPipelineLayout m_reducePipelineLayout;
+	VkPipeline m_reducePipeline;
+	VkSampler m_reduceSampler;					// MAX リダクションのサンプラー
+	VkDescriptorPool m_pyramidPool;				// 深度ピラミッドに関係するデスクリプタセット用 (作り直すたびに破棄する)
+	VkImage m_depthImage;
+	VkImageView m_depthView;
+	VkImage m_pyramidImage;
+	VkDeviceMemory m_pyramidMemory;
+	VkImageView m_pyramidView;					// 全ミップ (カリングで読む)
+	std::vector<VkImageView> m_pyramidMipViews;	// ミップごと (作るときに読み書きする)
+	std::vector<VkDescriptorSet> m_reduceSets;
+	uint32_t m_nPyramidWidth;
+	uint32_t m_nPyramidHeight;
+	uint32_t m_nPyramidLevels;
 
 	bool CreateTexture(const unsigned char* pPixels, uint32_t nWidth, uint32_t nHeight, uint32_t* pnTexture);
 	bool LoadTexture(int nResID, uint32_t* pnTexture);
 	bool LoadResourceModel(int nObjResID, int nTgaResID, MDKModel* pModel);
 	bool LoadglTFModel(MDKModel* pModel);
-	bool CreateModelBuffers(const std::vector<std::vector<float>>& vertices, const std::vector<uint32_t>& indices, MDKModel* pModel);
-	void DestroyModel(MDKModel* pModel);
+	bool BuildGPUScene();
+	bool CreateComputePipelines();
+	bool CreateComputePipeline(int nResID, VkPipelineLayout layout, VkPipeline* pPipeline);
+	bool CreateDepthPyramid(VkExtent2D extent);
+	void DestroyDepthPyramid();
+	void DestroyBuffer(MDKBuffer* pBuffer);
+	static glm::vec4 ComputeSphere(const glm::vec3& vMin, const glm::vec3& vMax, const glm::mat4& Model);
 	bool LoadShader(HINSTANCE hInst, int nResID, char** ppBuf);
 	bool LoadBinary(HINSTANCE hInst, int nResID, char** ppBuf, unsigned int* pnSize);
 	VkShaderModule CreateShaderModule(int nResID);

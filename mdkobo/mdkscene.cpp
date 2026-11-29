@@ -7,6 +7,7 @@
 #include <string>
 #include <sstream>
 #include <cfloat>
+#include <algorithm>
 
 #include "resource.h"
 
@@ -38,14 +39,43 @@ struct SceneUniforms
 	glm::vec4 LightPosition_worldspace;
 };
 
-// シェーダーの DrawConstants (push_constant) と同じ並び。描画ごとに設定する
-struct DrawConstants
+// シェーダーの ObjectData (std430) と同じ並び。物体 (描画単位) ごとに 1 つ
+struct GPUObject
 {
 	glm::mat4 M;
 	glm::vec4 BaseColor;
+	glm::vec4 Sphere;			// ワールド座標での境界球
+	glm::uvec4 Draw;			// indexCount, firstIndex, vertexOffset, モデルの種類
+};
+
+// cull.comp の push constant と同じ並び
+struct CullParams
+{
+	glm::mat4 View;
+	float P00;
+	float P11;
+	float znear;
+	float zfar;
+	float pyramidWidth;
+	float pyramidHeight;
+	uint32_t objectCount;
+	uint32_t pass;
+	uint32_t modelMask;
+	uint32_t occlusionEnabled;
+};
+
+// cull.comp の Stats と同じ並び
+struct GPUCullStats
+{
+	uint32_t nDrawnEarly;
+	uint32_t nDrawnLate;
+	uint32_t nOccluded;
+	uint32_t nTriangles;
 };
 
 static const glm::vec4 LIGHT_POSITION(4, 4, -4, 1);
+static const uint32_t CULL_GROUP_SIZE = 64;			// cull.comp の local_size_x
+static const uint32_t REDUCE_GROUP_SIZE = 16;		// depthreduce.comp の local_size_x, y
 
 CMDKScene::CMDKScene()
 	: m_context()
@@ -57,12 +87,42 @@ CMDKScene::CMDKScene()
 	, m_uniformMemory(VK_NULL_HANDLE)
 	, m_sampler(VK_NULL_HANDLE)
 	, m_bglTFLoaded(false)
+	, m_View(1.0f)
+	, m_Projection(1.0f)
+	, m_vertexBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
+	, m_indexBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
+	, m_objectBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
+	, m_visibilityBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
+	, m_statsBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
+	, m_pStats(NULL)
+	, m_nObjectCount(0)
+	, m_bOcclusion(true)
+	, m_cullSetLayout(VK_NULL_HANDLE)
+	, m_cullPipelineLayout(VK_NULL_HANDLE)
+	, m_cullPipeline(VK_NULL_HANDLE)
+	, m_reduceSetLayout(VK_NULL_HANDLE)
+	, m_reducePipelineLayout(VK_NULL_HANDLE)
+	, m_reducePipeline(VK_NULL_HANDLE)
+	, m_reduceSampler(VK_NULL_HANDLE)
+	, m_pyramidPool(VK_NULL_HANDLE)
+	, m_depthImage(VK_NULL_HANDLE)
+	, m_depthView(VK_NULL_HANDLE)
+	, m_pyramidImage(VK_NULL_HANDLE)
+	, m_pyramidMemory(VK_NULL_HANDLE)
+	, m_pyramidView(VK_NULL_HANDLE)
+	, m_nPyramidWidth(0)
+	, m_nPyramidHeight(0)
+	, m_nPyramidLevels(0)
 {
 	for (MDKModel& model : m_models)
 	{
 		model.bLoaded = false;
 		model.bVisible = true;
-		model.indexBuffer = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+	}
+	for (int i = 0; i < MDK_PASS_COUNT; i++)
+	{
+		m_indirectBuffers[i] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+		m_cullSets[i] = VK_NULL_HANDLE;
 	}
 }
 
@@ -81,6 +141,7 @@ bool CMDKScene::LoadglTF(const TCHAR* pszName)
 bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
 {
 	m_context = context;
+	m_bOcclusion = m_context.bSamplerMinMax;
 
 	// Projection matrix : Vulkan は深度が 0..1 で、Y 軸が下向き
 	glm::mat4 Projection = glm::perspectiveRH_ZO(glm::radians(45.0f), (float)nWidth / (float)nHeight, 0.1f, 100.0f);
@@ -92,6 +153,8 @@ bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
 		glm::vec3(0, 0, 0), // and looks at the origin
 		glm::vec3(0, 1, 0)  // Head is up (set to 0,-1,0 to look upside-down)
 	);
+	m_View = View;
+	m_Projection = Projection;
 
 	// 初期値を書き込んでおく (ビューが変わったら SetViewProjection で書き換える)
 	SceneUniforms uniforms;
@@ -137,6 +200,11 @@ bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
 		return false;
 	}
 
+	if (!CreateComputePipelines())
+	{
+		return false;
+	}
+
 	if (!LoadResourceModel(IDR_CUBE_OBJ, IDR_CUBE_TGA, &m_models[MDK_MODEL_RESOURCE]))
 	{
 		return false;
@@ -145,15 +213,20 @@ bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
 	// glTF は読めなくても、リソースのモデルだけで続ける
 	if (m_bglTFLoaded && !LoadglTFModel(&m_models[MDK_MODEL_GLTF]))
 	{
-		DestroyModel(&m_models[MDK_MODEL_GLTF]);
+		m_models[MDK_MODEL_GLTF].items.clear();
+		m_models[MDK_MODEL_GLTF].bLoaded = false;
 	}
 
-	return true;
+	// 全モデルの頂点・インデックス・物体データを GPU に置く
+	return BuildGPUScene();
 }
 
 // GPU がユニフォームバッファを使っていないとき (フェンスを待った後) に呼ぶこと
 void CMDKScene::SetViewProjection(const glm::mat4& View, const glm::mat4& Projection)
 {
+	m_View = View;
+	m_Projection = Projection;
+
 	if (m_uniformMemory == VK_NULL_HANDLE)
 	{
 		return;
@@ -182,7 +255,7 @@ bool CMDKScene::IsModelVisible(MDKModelType type) const
 	return IsModelLoaded(type) && m_models[type].bVisible;
 }
 
-// 描画中のコマンドには影響しないので、フレームの間ならいつ呼んでもよい
+// カリングの compute シェーダーに表示中のモデルを渡すだけなので、フレームの間ならいつ呼んでもよい
 void CMDKScene::SetModelVisible(MDKModelType type, bool bVisible)
 {
 	if (type < 0 || type >= MDK_MODEL_COUNT)
@@ -190,6 +263,51 @@ void CMDKScene::SetModelVisible(MDKModelType type, bool bVisible)
 		return;
 	}
 	m_models[type].bVisible = bVisible;
+}
+
+bool CMDKScene::IsOcclusionCullingSupported() const
+{
+	return m_context.bSamplerMinMax;
+}
+
+bool CMDKScene::IsOcclusionCullingEnabled() const
+{
+	return m_bOcclusion;
+}
+
+void CMDKScene::SetOcclusionCulling(bool bEnable)
+{
+	m_bOcclusion = bEnable && IsOcclusionCullingSupported();
+}
+
+void CMDKScene::GetCullStats(MDKCullStats* pStats) const
+{
+	memset(pStats, 0, sizeof(*pStats));
+	pStats->nObjects = m_nObjectCount;
+	if (m_pStats != NULL)
+	{
+		const GPUCullStats* pGPU = (const GPUCullStats*)m_pStats;
+		pStats->nDrawnEarly = pGPU->nDrawnEarly;
+		pStats->nDrawnLate = pGPU->nDrawnLate;
+		pStats->nOccluded = pGPU->nOccluded;
+		pStats->nTriangles = pGPU->nTriangles;
+	}
+}
+
+// 物体の範囲 (モデル座標の AABB) を Model で変換し、ワールド座標の境界球にする
+glm::vec4 CMDKScene::ComputeSphere(const glm::vec3& vMin, const glm::vec3& vMax, const glm::mat4& Model)
+{
+	glm::vec3 wMin(FLT_MAX);
+	glm::vec3 wMax(-FLT_MAX);
+	for (int i = 0; i < 8; i++)
+	{
+		glm::vec3 corner((i & 1) ? vMax.x : vMin.x, (i & 2) ? vMax.y : vMin.y, (i & 4) ? vMax.z : vMin.z);
+		glm::vec3 p = glm::vec3(Model * glm::vec4(corner, 1.0f));
+		wMin = glm::min(wMin, p);
+		wMax = glm::max(wMax, p);
+	}
+	glm::vec3 center = (wMin + wMax) * 0.5f;
+	return glm::vec4(center, glm::length(wMax - center));
 }
 
 bool CMDKScene::LoadTexture(int nResID, uint32_t* pnTexture)
@@ -301,38 +419,14 @@ bool CMDKScene::CreateTexture(const unsigned char* pPixels, uint32_t nWidth, uin
 		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
 		viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
 		viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-		bResult = vkCreateImageView(m_context.device, &viewInfo, NULL, &texture.view) == VK_SUCCESS
-			&& AllocateDescriptorSet(texture.view, &texture.descriptorSet);
+		// デスクリプタセットは物体データのバッファができてから BuildGPUScene で作る
+		bResult = vkCreateImageView(m_context.device, &viewInfo, NULL, &texture.view) == VK_SUCCESS;
 	}
 
 	// 失敗しても Term で破棄できるように追加しておく
 	*pnTexture = (uint32_t)m_textures.size();
 	m_textures.push_back(texture);
 	return bResult;
-}
-
-// 頂点データ (位置, 法線, UV を並べたもの) ごとに頂点バッファを作り、インデックスバッファを 1 つ作る。
-// 描画中は GPU が毎フレーム読むので、GPU 専用のメモリ (DEVICE_LOCAL) に置く
-bool CMDKScene::CreateModelBuffers(const std::vector<std::vector<float>>& vertices, const std::vector<uint32_t>& indices, MDKModel* pModel)
-{
-	for (const std::vector<float>& data : vertices)
-	{
-		MDKBuffer buffer = { VK_NULL_HANDLE, VK_NULL_HANDLE };
-		bool bResult = !data.empty()
-			&& CreateDeviceLocalBuffer(data.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, data.data(), &buffer.buffer, &buffer.memory);
-		pModel->vertexBuffers.push_back(buffer);
-		if (!bResult)
-		{
-			return false;
-		}
-	}
-
-	if (indices.empty())
-	{
-		return false;
-	}
-	return CreateDeviceLocalBuffer(indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices.data(),
-		&pModel->indexBuffer.buffer, &pModel->indexBuffer.memory);
 }
 
 // GPU 専用のメモリ (DEVICE_LOCAL) にバッファを作り、pData をステージングバッファ経由でコピーする。
@@ -362,22 +456,15 @@ bool CMDKScene::CreateDeviceLocalBuffer(VkDeviceSize size, VkBufferUsageFlags us
 	return bResult;
 }
 
-void CMDKScene::DestroyModel(MDKModel* pModel)
+void CMDKScene::DestroyBuffer(MDKBuffer* pBuffer)
 {
-	VkDevice device = m_context.device;
-	for (MDKBuffer& buffer : pModel->vertexBuffers)
-	{
-		vkDestroyBuffer(device, buffer.buffer, NULL);
-		vkFreeMemory(device, buffer.memory, NULL);
-	}
-	pModel->vertexBuffers.clear();
-	vkDestroyBuffer(device, pModel->indexBuffer.buffer, NULL);
-	vkFreeMemory(device, pModel->indexBuffer.memory, NULL);
-	pModel->indexBuffer = { VK_NULL_HANDLE, VK_NULL_HANDLE };
-	pModel->items.clear();
-	pModel->bLoaded = false;
+	vkDestroyBuffer(m_context.device, pBuffer->buffer, NULL);
+	vkFreeMemory(m_context.device, pBuffer->memory, NULL);
+	pBuffer->buffer = VK_NULL_HANDLE;
+	pBuffer->memory = VK_NULL_HANDLE;
 }
 
+// 頂点 (位置, 法線, UV) とインデックスは、全モデルで共通のバッファに追加する (BuildGPUScene で GPU に置く)
 bool CMDKScene::LoadResourceModel(int nObjResID, int nTgaResID, MDKModel* pModel)
 {
 	uint32_t nTexture = 0;
@@ -413,41 +500,39 @@ bool CMDKScene::LoadResourceModel(int nObjResID, int nTgaResID, MDKModel* pModel
 	}
 	// 同じ頂点をまとめて、頂点 (位置, 法線, UV) とインデックスに分ける
 	std::vector<unsigned short> indices;
-	std::vector<std::vector<float>> indexed_vertices(1);
-	if (!ReIndexObjModel(vertices, uvs, normals, indices, indexed_vertices[0]))
-	{
-		return false;
-	}
-
-	// glTF と同じ形 (uint32) にそろえる
-	std::vector<uint32_t> indices32(indices.begin(), indices.end());
-	if (!CreateModelBuffers(indexed_vertices, indices32, pModel))
+	std::vector<float> indexed_vertices;
+	if (!ReIndexObjModel(vertices, uvs, normals, indices, indexed_vertices))
 	{
 		return false;
 	}
 
 	MDKDrawItem item;
-	item.nVertexBuffer = 0;
-	item.nFirstIndex = 0;
-	item.nIndexCount = (uint32_t)indices32.size();
+	item.nVertexOffset = (int32_t)(m_vertexData.size() / 8);
+	item.nFirstIndex = (uint32_t)m_indexData.size();
+	item.nIndexCount = (uint32_t)indices.size();
 	item.nTexture = nTexture;
 	item.Model = glm::mat4(1.0f);
 	item.BaseColor = glm::vec4(1.0f);
+	item.Sphere = ComputeSphere(glm::vec3(vMin.x, vMin.y, vMin.z), glm::vec3(vMax.x, vMax.y, vMax.z), item.Model);
 	pModel->items.push_back(item);
+
+	m_vertexData.insert(m_vertexData.end(), indexed_vertices.begin(), indexed_vertices.end());
+	m_indexData.insert(m_indexData.end(), indices.begin(), indices.end());
 
 	pModel->bLoaded = true;
 	return true;
 }
 
-// LoadglTF で読んだ glTF から GPU のデータを作る。
-// 頂点データ (GetVertexData) ごとに頂点バッファを 1 つ作り、それを共有する primitive は同じバッファで描く
+// LoadglTF で読んだ glTF から、描画単位と頂点・インデックスを作る。
+// glTF の頂点データ (GetVertexData) は共通の頂点バッファに 1 回だけ入れ、それを使う primitive は vertexOffset で参照する
 bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 {
 	CMDKglTF* pglTF = CMDKglTF::GetInstance();
 
 	// 頂点データを 位置(3), 法線(3), UV(2) の並びにする (ない要素は 0)
 	int nVertexDataCount = pglTF->GetVertexDataCount();
-	std::vector<std::vector<float>> vertices(nVertexDataCount);
+	std::vector<float> vertices;
+	std::vector<int32_t> vertexOffset(nVertexDataCount);
 	std::vector<MDKglTFVertexData> vertexData(nVertexDataCount);
 	for (int i = 0; i < nVertexDataCount; i++)
 	{
@@ -456,11 +541,12 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 		{
 			return false;
 		}
-		std::vector<float>& dst = vertices[i];
-		dst.resize((size_t)src.nVertexCount * 8, 0.0f);
+		vertexOffset[i] = (int32_t)((m_vertexData.size() + vertices.size()) / 8);
+		size_t nStart = vertices.size();
+		vertices.resize(nStart + (size_t)src.nVertexCount * 8, 0.0f);
 		for (unsigned int v = 0; v < src.nVertexCount; v++)
 		{
-			float* p = &dst[(size_t)v * 8];
+			float* p = &vertices[nStart + (size_t)v * 8];
 			memcpy(p, &src.pPositions[v * 3], sizeof(float) * 3);
 			if (src.pNormals != NULL)
 			{
@@ -473,9 +559,15 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 		}
 	}
 
-	// 全 primitive のインデックスを 1 つにまとめ、メッシュ・primitive ごとの開始位置を覚えておく
+	// 全 primitive のインデックスを 1 つにまとめ、メッシュ・primitive ごとの開始位置と範囲 (AABB) を覚えておく
+	struct PrimitiveInfo
+	{
+		uint32_t nFirstIndex;
+		glm::vec3 vMin;
+		glm::vec3 vMax;
+	};
 	std::vector<uint32_t> indices;
-	std::vector<std::vector<uint32_t>> firstIndex(pglTF->GetMeshCount());
+	std::vector<std::vector<PrimitiveInfo>> primitiveInfo(pglTF->GetMeshCount());
 	for (int i = 0; i < pglTF->GetMeshCount(); i++)
 	{
 		MDKglTFMesh mesh;
@@ -486,15 +578,23 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 		for (unsigned int j = 0; j < mesh.nPrimitiveCount; j++)
 		{
 			const MDKglTFPrimitive& primitive = mesh.pPrimitives[j];
-			firstIndex[i].push_back((uint32_t)indices.size());
+			PrimitiveInfo info = { (uint32_t)(m_indexData.size() + indices.size()), glm::vec3(FLT_MAX), glm::vec3(-FLT_MAX) };
 			if (primitive.pIndices != NULL)
 			{
 				indices.insert(indices.end(), primitive.pIndices, primitive.pIndices + primitive.nIndexCount);
+				for (unsigned int k = 0; k < primitive.nIndexCount; k++)
+				{
+					glm::vec3 p = glm::make_vec3(&primitive.pPositions[primitive.pIndices[k] * 3]);
+					info.vMin = glm::min(info.vMin, p);
+					info.vMax = glm::max(info.vMax, p);
+				}
 			}
+			primitiveInfo[i].push_back(info);
 		}
 	}
 
 	// シーンのルートからノードをたどり、メッシュを持つノードの primitive を描画の単位にする
+	std::vector<MDKDrawItem> items;
 	std::vector<int> stack;
 	for (int i = pglTF->GetRootNodeCount() - 1; i >= 0; i--)
 	{
@@ -529,9 +629,10 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 				continue;	// 三角形以外 (点や線) は描かない
 			}
 
+			const PrimitiveInfo& info = primitiveInfo[node.nMesh][j];
 			MDKDrawItem item;
-			item.nVertexBuffer = (uint32_t)primitive.nVertexData;
-			item.nFirstIndex = firstIndex[node.nMesh][j];
+			item.nVertexOffset = vertexOffset[primitive.nVertexData];
+			item.nFirstIndex = info.nFirstIndex;
 			item.nIndexCount = primitive.nIndexCount;
 			item.nTexture = 0;	// glTF のテクスチャはまだ使わない (白)
 			item.Model = glm::make_mat4(node.worldMatrix);
@@ -541,20 +642,127 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 			{
 				item.BaseColor = glm::make_vec4(material.baseColorFactor);
 			}
-			pModel->items.push_back(item);
+			item.Sphere = ComputeSphere(info.vMin, info.vMax, item.Model);
+			items.push_back(item);
 		}
 	}
 
-	if (pModel->items.empty())
-	{
-		return false;
-	}
-	if (!CreateModelBuffers(vertices, indices, pModel))
+	if (items.empty())
 	{
 		return false;
 	}
 
+	// 成功したときだけ共通のバッファに追加する
+	m_vertexData.insert(m_vertexData.end(), vertices.begin(), vertices.end());
+	m_indexData.insert(m_indexData.end(), indices.begin(), indices.end());
+	pModel->items = items;
 	pModel->bLoaded = true;
+	return true;
+}
+
+// 全モデルの描画単位を、テクスチャごとにまとめて GPU の物体データにする。
+// 頂点・インデックス・物体データ・間接描画コマンド・見えていたかのバッファを作る
+bool CMDKScene::BuildGPUScene()
+{
+	std::vector<GPUObject> objects;
+	std::vector<uint32_t> textures;
+	for (int nType = 0; nType < MDK_MODEL_COUNT; nType++)
+	{
+		const MDKModel& model = m_models[nType];
+		if (!model.bLoaded)
+		{
+			continue;
+		}
+		for (const MDKDrawItem& item : model.items)
+		{
+			GPUObject object;
+			object.M = item.Model;
+			object.BaseColor = item.BaseColor;
+			object.Sphere = item.Sphere;
+			object.Draw = glm::uvec4(item.nIndexCount, item.nFirstIndex, (uint32_t)item.nVertexOffset, (uint32_t)nType);
+			objects.push_back(object);
+			textures.push_back(item.nTexture);
+		}
+	}
+	if (objects.empty() || m_vertexData.empty() || m_indexData.empty())
+	{
+		return false;
+	}
+
+	// テクスチャごとに 1 回の間接描画で描けるように、テクスチャの順に並べる
+	std::vector<uint32_t> order(objects.size());
+	for (uint32_t i = 0; i < (uint32_t)order.size(); i++)
+	{
+		order[i] = i;
+	}
+	std::stable_sort(order.begin(), order.end(), [&textures](uint32_t a, uint32_t b) { return textures[a] < textures[b]; });
+	std::vector<GPUObject> sorted(objects.size());
+	m_batches.clear();
+	for (uint32_t i = 0; i < (uint32_t)order.size(); i++)
+	{
+		sorted[i] = objects[order[i]];
+		uint32_t nTexture = textures[order[i]];
+		if (m_batches.empty() || m_batches.back().nTexture != nTexture)
+		{
+			m_batches.push_back({ nTexture, i, 0 });
+		}
+		m_batches.back().nObjectCount++;
+	}
+	m_nObjectCount = (uint32_t)sorted.size();
+
+	// GPU が毎フレーム読むものは GPU 専用のメモリに置く
+	if (!CreateDeviceLocalBuffer(m_vertexData.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, m_vertexData.data(),
+			&m_vertexBuffer.buffer, &m_vertexBuffer.memory)
+		|| !CreateDeviceLocalBuffer(m_indexData.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, m_indexData.data(),
+			&m_indexBuffer.buffer, &m_indexBuffer.memory)
+		|| !CreateDeviceLocalBuffer(sorted.size() * sizeof(GPUObject), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, sorted.data(),
+			&m_objectBuffer.buffer, &m_objectBuffer.memory))
+	{
+		return false;
+	}
+	// CPU 側のコピーはもう要らない
+	std::vector<float>().swap(m_vertexData);
+	std::vector<uint32_t>().swap(m_indexData);
+
+	// 間接描画コマンドはカリングの compute シェーダーが毎フレーム書く。最初は 0 (何も描かない)
+	std::vector<VkDrawIndexedIndirectCommand> commands(m_nObjectCount);
+	memset(commands.data(), 0, commands.size() * sizeof(VkDrawIndexedIndirectCommand));
+	for (int i = 0; i < MDK_PASS_COUNT; i++)
+	{
+		if (!CreateDeviceLocalBuffer(commands.size() * sizeof(VkDrawIndexedIndirectCommand), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+			commands.data(), &m_indirectBuffers[i].buffer, &m_indirectBuffers[i].memory))
+		{
+			return false;
+		}
+	}
+
+	// 前のフレームで見えていたか。最初は 0 なので、最初のフレームは late パスですべて判定する
+	std::vector<uint32_t> visibility(m_nObjectCount, 0);
+	if (!CreateDeviceLocalBuffer(visibility.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visibility.data(),
+		&m_visibilityBuffer.buffer, &m_visibilityBuffer.memory))
+	{
+		return false;
+	}
+
+	// 統計は CPU から読むので、CPU から見えるメモリに置いて、マップしたままにする
+	GPUCullStats stats = {};
+	if (!CreateBuffer(sizeof(GPUCullStats), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &stats, &m_statsBuffer.buffer, &m_statsBuffer.memory)
+		|| vkMapMemory(m_context.device, m_statsBuffer.memory, 0, sizeof(GPUCullStats), 0, &m_pStats) != VK_SUCCESS)
+	{
+		m_pStats = NULL;
+		return false;
+	}
+
+	// テクスチャごとのデスクリプタセット (SceneUniforms、テクスチャ、物体データ)
+	for (MDKTexture& texture : m_textures)
+	{
+		if (texture.view == VK_NULL_HANDLE || !AllocateDescriptorSet(texture.view, &texture.descriptorSet))
+		{
+			return false;
+		}
+	}
+
 	return true;
 }
 
@@ -730,14 +938,11 @@ bool CMDKScene::CreatePipeline(int nVertResID, int nFragResID)
 	colorBlend.attachmentCount = 1;
 	colorBlend.pAttachments = &blendAttachment;
 
-	// 描画ごとに変わるモデル行列と色は push constant で渡す
-	VkPushConstantRange pushConstant = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DrawConstants) };
+	// 描画ごとに変わるモデル行列と色は、物体データ (binding 2) から gl_InstanceIndex で読む
 	VkPipelineLayoutCreateInfo layoutInfo = {};
 	layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	layoutInfo.setLayoutCount = 1;
 	layoutInfo.pSetLayouts = &m_descriptorSetLayout;
-	layoutInfo.pushConstantRangeCount = 1;
-	layoutInfo.pPushConstantRanges = &pushConstant;
 	bool bResult = vkCreatePipelineLayout(m_context.device, &layoutInfo, NULL, &m_pipelineLayout) == VK_SUCCESS;
 
 	if (bResult)
@@ -771,8 +976,8 @@ static const uint32_t MAX_TEXTURES = 64;
 
 bool CMDKScene::CreateDescriptorPool()
 {
-	// binding 0 : SceneUniforms, binding 1 : myTextureSampler
-	VkDescriptorSetLayoutBinding bindings[2] = {};
+	// binding 0 : SceneUniforms, binding 1 : myTextureSampler, binding 2 : Objects (物体データ)
+	VkDescriptorSetLayoutBinding bindings[3] = {};
 	bindings[0].binding = 0;
 	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 	bindings[0].descriptorCount = 1;
@@ -781,24 +986,29 @@ bool CMDKScene::CreateDescriptorPool()
 	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	bindings[1].descriptorCount = 1;
 	bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	bindings[2].binding = 2;
+	bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bindings[2].descriptorCount = 1;
+	bindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 
 	VkDescriptorSetLayoutCreateInfo layoutInfo = {};
 	layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layoutInfo.bindingCount = 2;
+	layoutInfo.bindingCount = 3;
 	layoutInfo.pBindings = bindings;
 	if (vkCreateDescriptorSetLayout(m_context.device, &layoutInfo, NULL, &m_descriptorSetLayout) != VK_SUCCESS)
 	{
 		return false;
 	}
 
-	VkDescriptorPoolSize poolSizes[2] = {
+	VkDescriptorPoolSize poolSizes[3] = {
 		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, MAX_TEXTURES },
 		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_TEXTURES },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_TEXTURES },
 	};
 	VkDescriptorPoolCreateInfo poolInfo = {};
 	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 	poolInfo.maxSets = MAX_TEXTURES;
-	poolInfo.poolSizeCount = 2;
+	poolInfo.poolSizeCount = 3;
 	poolInfo.pPoolSizes = poolSizes;
 	if (vkCreateDescriptorPool(m_context.device, &poolInfo, NULL, &m_descriptorPool) != VK_SUCCESS)
 	{
@@ -808,7 +1018,7 @@ bool CMDKScene::CreateDescriptorPool()
 	return true;
 }
 
-// SceneUniforms と view のテクスチャを参照するデスクリプタセットを作る
+// SceneUniforms、view のテクスチャ、物体データを参照するデスクリプタセットを作る
 bool CMDKScene::AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescriptorSet)
 {
 	VkDescriptorSetAllocateInfo allocInfo = {};
@@ -824,7 +1034,8 @@ bool CMDKScene::AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescri
 
 	VkDescriptorBufferInfo bufferInfo = { m_uniformBuffer, 0, sizeof(SceneUniforms) };
 	VkDescriptorImageInfo imageInfo = { m_sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-	VkWriteDescriptorSet writes[2] = {};
+	VkDescriptorBufferInfo objectInfo = { m_objectBuffer.buffer, 0, VK_WHOLE_SIZE };
+	VkWriteDescriptorSet writes[3] = {};
 	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 	writes[0].dstSet = *pDescriptorSet;
 	writes[0].dstBinding = 0;
@@ -837,7 +1048,13 @@ bool CMDKScene::AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescri
 	writes[1].descriptorCount = 1;
 	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	writes[1].pImageInfo = &imageInfo;
-	vkUpdateDescriptorSets(m_context.device, 2, writes, 0, NULL);
+	writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[2].dstSet = *pDescriptorSet;
+	writes[2].dstBinding = 2;
+	writes[2].descriptorCount = 1;
+	writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[2].pBufferInfo = &objectInfo;
+	vkUpdateDescriptorSets(m_context.device, 3, writes, 0, NULL);
 
 	return true;
 }
@@ -1258,7 +1475,435 @@ bool CMDKScene::getSimilarVertexIndex_fast(PackedVertex& packed, std::map<Packed
 	}
 }
 
-void CMDKScene::Draw(VkCommandBuffer commandBuffer, VkExtent2D extent)
+// カリング (cull.comp) と深度ピラミッド作成 (depthreduce.comp) のパイプラインを作る
+bool CMDKScene::CreateComputePipelines()
+{
+	// cull.comp : 0 物体データ, 1 間接描画コマンド, 2 見えていたか, 3 統計, 4 深度ピラミッド
+	VkDescriptorSetLayoutBinding cullBindings[5] = {};
+	for (uint32_t i = 0; i < 5; i++)
+	{
+		cullBindings[i].binding = i;
+		cullBindings[i].descriptorType = (i < 4) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		cullBindings[i].descriptorCount = 1;
+		cullBindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo setLayoutInfo = {};
+	setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	setLayoutInfo.bindingCount = 5;
+	setLayoutInfo.pBindings = cullBindings;
+	if (vkCreateDescriptorSetLayout(m_context.device, &setLayoutInfo, NULL, &m_cullSetLayout) != VK_SUCCESS)
+	{
+		return false;
+	}
+
+	VkPushConstantRange cullPush = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullParams) };
+	VkPipelineLayoutCreateInfo layoutInfo = {};
+	layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	layoutInfo.setLayoutCount = 1;
+	layoutInfo.pSetLayouts = &m_cullSetLayout;
+	layoutInfo.pushConstantRangeCount = 1;
+	layoutInfo.pPushConstantRanges = &cullPush;
+	if (vkCreatePipelineLayout(m_context.device, &layoutInfo, NULL, &m_cullPipelineLayout) != VK_SUCCESS
+		|| !CreateComputePipeline(IDR_CULL_CSHADER, m_cullPipelineLayout, &m_cullPipeline))
+	{
+		return false;
+	}
+
+	// depthreduce.comp : 0 読むイメージ (前のミップ), 1 書くイメージ (このミップ)
+	VkDescriptorSetLayoutBinding reduceBindings[2] = {};
+	reduceBindings[0].binding = 0;
+	reduceBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	reduceBindings[0].descriptorCount = 1;
+	reduceBindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	reduceBindings[1].binding = 1;
+	reduceBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	reduceBindings[1].descriptorCount = 1;
+	reduceBindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	setLayoutInfo.bindingCount = 2;
+	setLayoutInfo.pBindings = reduceBindings;
+	if (vkCreateDescriptorSetLayout(m_context.device, &setLayoutInfo, NULL, &m_reduceSetLayout) != VK_SUCCESS)
+	{
+		return false;
+	}
+
+	VkPushConstantRange reducePush = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(glm::vec2) };
+	layoutInfo.pSetLayouts = &m_reduceSetLayout;
+	layoutInfo.pPushConstantRanges = &reducePush;
+	if (vkCreatePipelineLayout(m_context.device, &layoutInfo, NULL, &m_reducePipelineLayout) != VK_SUCCESS
+		|| !CreateComputePipeline(IDR_DEPTHREDUCE_CSHADER, m_reducePipelineLayout, &m_reducePipeline))
+	{
+		return false;
+	}
+
+	// 深度ピラミッド用のサンプラー : 2x2 テクセルの最大値 (一番奥の深度) を返す (VK_EXT_sampler_filter_minmax)
+	VkSamplerReductionModeCreateInfoEXT reductionInfo = {};
+	reductionInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO_EXT;
+	reductionInfo.reductionMode = VK_SAMPLER_REDUCTION_MODE_MAX_EXT;
+	VkSamplerCreateInfo samplerInfo = {};
+	samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+	samplerInfo.pNext = m_context.bSamplerMinMax ? &reductionInfo : NULL;	// 使えなければオクルージョンカリングはしない
+	samplerInfo.magFilter = VK_FILTER_LINEAR;
+	samplerInfo.minFilter = VK_FILTER_LINEAR;
+	samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+	samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+	samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+	samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+	samplerInfo.minLod = 0.0f;
+	samplerInfo.maxLod = 16.0f;
+	if (vkCreateSampler(m_context.device, &samplerInfo, NULL, &m_reduceSampler) != VK_SUCCESS)
+	{
+		return false;
+	}
+
+	return true;
+}
+
+bool CMDKScene::CreateComputePipeline(int nResID, VkPipelineLayout layout, VkPipeline* pPipeline)
+{
+	VkShaderModule shader = CreateShaderModule(nResID);
+	if (shader == VK_NULL_HANDLE)
+	{
+		return false;
+	}
+
+	VkComputePipelineCreateInfo pipelineInfo = {};
+	pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	pipelineInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipelineInfo.stage.module = shader;
+	pipelineInfo.stage.pName = "main";
+	pipelineInfo.layout = layout;
+	bool bResult = vkCreateComputePipelines(m_context.device, VK_NULL_HANDLE, 1, &pipelineInfo, NULL, pPipeline) == VK_SUCCESS;
+
+	vkDestroyShaderModule(m_context.device, shader, NULL);
+	return bResult;
+}
+
+// v 以下で最大の 2 のべき乗
+static uint32_t PreviousPow2(uint32_t v)
+{
+	uint32_t r = 1;
+	while (r * 2 <= v)
+	{
+		r *= 2;
+	}
+	return r;
+}
+
+bool CMDKScene::SetDepthTarget(VkImage depthImage, VkImageView depthView, VkExtent2D extent)
+{
+	ReleaseDepthTarget();
+	m_depthImage = depthImage;
+	m_depthView = depthView;
+	return CreateDepthPyramid(extent);
+}
+
+void CMDKScene::ReleaseDepthTarget()
+{
+	DestroyDepthPyramid();
+	m_depthImage = VK_NULL_HANDLE;
+	m_depthView = VK_NULL_HANDLE;
+}
+
+// 深度ピラミッド (各ミップの 1 テクセルが、その範囲で一番奥の深度を持つ) と、それを使うデスクリプタセットを作る。
+// 大きさは画面以下の 2 のべき乗にして、どのミップも前のミップのちょうど半分になるようにする
+bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
+{
+	VkDevice device = m_context.device;
+	m_nPyramidWidth = PreviousPow2(extent.width);
+	m_nPyramidHeight = PreviousPow2(extent.height);
+	m_nPyramidLevels = 1;
+	while ((std::max)(m_nPyramidWidth, m_nPyramidHeight) >> m_nPyramidLevels)
+	{
+		m_nPyramidLevels++;
+	}
+
+	VkImageCreateInfo imageInfo = {};
+	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	imageInfo.imageType = VK_IMAGE_TYPE_2D;
+	imageInfo.format = VK_FORMAT_R32_SFLOAT;
+	imageInfo.extent = { m_nPyramidWidth, m_nPyramidHeight, 1 };
+	imageInfo.mipLevels = m_nPyramidLevels;
+	imageInfo.arrayLayers = 1;
+	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+	imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+	imageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (vkCreateImage(device, &imageInfo, NULL, &m_pyramidImage) != VK_SUCCESS)
+	{
+		return false;
+	}
+	VkMemoryRequirements memReq;
+	vkGetImageMemoryRequirements(device, m_pyramidImage, &memReq);
+	VkMemoryAllocateInfo allocInfo = {};
+	allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocInfo.allocationSize = memReq.size;
+	allocInfo.memoryTypeIndex = FindMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (vkAllocateMemory(device, &allocInfo, NULL, &m_pyramidMemory) != VK_SUCCESS
+		|| vkBindImageMemory(device, m_pyramidImage, m_pyramidMemory, 0) != VK_SUCCESS)
+	{
+		return false;
+	}
+
+	VkImageViewCreateInfo viewInfo = {};
+	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	viewInfo.image = m_pyramidImage;
+	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	viewInfo.format = VK_FORMAT_R32_SFLOAT;
+	viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, m_nPyramidLevels, 0, 1 };
+	if (vkCreateImageView(device, &viewInfo, NULL, &m_pyramidView) != VK_SUCCESS)
+	{
+		return false;
+	}
+	m_pyramidMipViews.resize(m_nPyramidLevels, VK_NULL_HANDLE);
+	for (uint32_t i = 0; i < m_nPyramidLevels; i++)
+	{
+		viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i, 1, 0, 1 };
+		if (vkCreateImageView(device, &viewInfo, NULL, &m_pyramidMipViews[i]) != VK_SUCCESS)
+		{
+			return false;
+		}
+	}
+
+	// ずっと GENERAL のまま読み書きする
+	VkCommandBuffer commandBuffer = BeginOneTimeCommands();
+	VkImageMemoryBarrier barrier = {};
+	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	barrier.srcAccessMask = 0;
+	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = m_pyramidImage;
+	barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, m_nPyramidLevels, 0, 1 };
+	vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+	EndOneTimeCommands(commandBuffer);
+
+	// デスクリプタセット : ミップごとの作成用 (m_nPyramidLevels 個) と、パスごとのカリング用 (2 個)
+	VkDescriptorPoolSize poolSizes[3] = {
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_nPyramidLevels + MDK_PASS_COUNT },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, m_nPyramidLevels },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * MDK_PASS_COUNT },
+	};
+	VkDescriptorPoolCreateInfo poolInfo = {};
+	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	poolInfo.maxSets = m_nPyramidLevels + MDK_PASS_COUNT;
+	poolInfo.poolSizeCount = 3;
+	poolInfo.pPoolSizes = poolSizes;
+	if (vkCreateDescriptorPool(device, &poolInfo, NULL, &m_pyramidPool) != VK_SUCCESS)
+	{
+		return false;
+	}
+
+	m_reduceSets.resize(m_nPyramidLevels, VK_NULL_HANDLE);
+	for (uint32_t i = 0; i < m_nPyramidLevels; i++)
+	{
+		VkDescriptorSetAllocateInfo setInfo = {};
+		setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		setInfo.descriptorPool = m_pyramidPool;
+		setInfo.descriptorSetCount = 1;
+		setInfo.pSetLayouts = &m_reduceSetLayout;
+		if (vkAllocateDescriptorSets(device, &setInfo, &m_reduceSets[i]) != VK_SUCCESS)
+		{
+			return false;
+		}
+
+		// 0 番のミップは深度バッファ (early パスの後の DEPTH_STENCIL_READ_ONLY_OPTIMAL) から作る
+		VkDescriptorImageInfo srcInfo = (i == 0)
+			? VkDescriptorImageInfo{ m_reduceSampler, m_depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }
+			: VkDescriptorImageInfo{ m_reduceSampler, m_pyramidMipViews[i - 1], VK_IMAGE_LAYOUT_GENERAL };
+		VkDescriptorImageInfo dstInfo = { VK_NULL_HANDLE, m_pyramidMipViews[i], VK_IMAGE_LAYOUT_GENERAL };
+		VkWriteDescriptorSet writes[2] = {};
+		writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[0].dstSet = m_reduceSets[i];
+		writes[0].dstBinding = 0;
+		writes[0].descriptorCount = 1;
+		writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writes[0].pImageInfo = &srcInfo;
+		writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[1].dstSet = m_reduceSets[i];
+		writes[1].dstBinding = 1;
+		writes[1].descriptorCount = 1;
+		writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		writes[1].pImageInfo = &dstInfo;
+		vkUpdateDescriptorSets(device, 2, writes, 0, NULL);
+	}
+
+	for (int nPass = 0; nPass < MDK_PASS_COUNT; nPass++)
+	{
+		VkDescriptorSetAllocateInfo setInfo = {};
+		setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		setInfo.descriptorPool = m_pyramidPool;
+		setInfo.descriptorSetCount = 1;
+		setInfo.pSetLayouts = &m_cullSetLayout;
+		if (vkAllocateDescriptorSets(device, &setInfo, &m_cullSets[nPass]) != VK_SUCCESS)
+		{
+			m_cullSets[nPass] = VK_NULL_HANDLE;
+			return false;
+		}
+
+		VkDescriptorBufferInfo bufferInfos[4] = {
+			{ m_objectBuffer.buffer, 0, VK_WHOLE_SIZE },
+			{ m_indirectBuffers[nPass].buffer, 0, VK_WHOLE_SIZE },
+			{ m_visibilityBuffer.buffer, 0, VK_WHOLE_SIZE },
+			{ m_statsBuffer.buffer, 0, VK_WHOLE_SIZE },
+		};
+		VkDescriptorImageInfo pyramidInfo = { m_reduceSampler, m_pyramidView, VK_IMAGE_LAYOUT_GENERAL };
+		VkWriteDescriptorSet writes[5] = {};
+		for (uint32_t i = 0; i < 5; i++)
+		{
+			writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			writes[i].dstSet = m_cullSets[nPass];
+			writes[i].dstBinding = i;
+			writes[i].descriptorCount = 1;
+			if (i < 4)
+			{
+				writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+				writes[i].pBufferInfo = &bufferInfos[i];
+			}
+			else
+			{
+				writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+				writes[i].pImageInfo = &pyramidInfo;
+			}
+		}
+		vkUpdateDescriptorSets(device, 5, writes, 0, NULL);
+	}
+
+	return true;
+}
+
+void CMDKScene::DestroyDepthPyramid()
+{
+	VkDevice device = m_context.device;
+	if (device == VK_NULL_HANDLE)
+	{
+		return;
+	}
+	vkDestroyDescriptorPool(device, m_pyramidPool, NULL);	// デスクリプタセットも一緒に破棄される
+	m_pyramidPool = VK_NULL_HANDLE;
+	m_reduceSets.clear();
+	for (int i = 0; i < MDK_PASS_COUNT; i++)
+	{
+		m_cullSets[i] = VK_NULL_HANDLE;
+	}
+	for (VkImageView view : m_pyramidMipViews)
+	{
+		vkDestroyImageView(device, view, NULL);
+	}
+	m_pyramidMipViews.clear();
+	vkDestroyImageView(device, m_pyramidView, NULL);
+	vkDestroyImage(device, m_pyramidImage, NULL);
+	vkFreeMemory(device, m_pyramidMemory, NULL);
+	m_pyramidView = VK_NULL_HANDLE;
+	m_pyramidImage = VK_NULL_HANDLE;
+	m_pyramidMemory = VK_NULL_HANDLE;
+	m_nPyramidWidth = 0;
+	m_nPyramidHeight = 0;
+	m_nPyramidLevels = 0;
+}
+
+// フレームの最初 : 統計を 0 にし、前のフレームの読み書きが終わってから今のフレームの compute が始まるようにする
+void CMDKScene::BeginFrame(VkCommandBuffer commandBuffer)
+{
+	VkMemoryBarrier barrier = {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+
+	vkCmdFillBuffer(commandBuffer, m_statsBuffer.buffer, 0, VK_WHOLE_SIZE, 0);
+
+	// 前のフレーム : 見えていたかの書き込み (compute)、深度ピラミッドの読み書き (compute)、間接描画コマンドの読み込み
+	// 今のフレーム : 統計の 0 クリア (transfer)
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+}
+
+// 物体ごとに描くかどうかを compute シェーダーで決め、間接描画コマンドを書く
+void CMDKScene::Cull(VkCommandBuffer commandBuffer, MDKRenderPass pass)
+{
+	if (m_cullSets[pass] == VK_NULL_HANDLE)
+	{
+		return;
+	}
+
+	CullParams params = {};
+	params.View = m_View;
+	params.P00 = m_Projection[0][0];
+	params.P11 = fabsf(m_Projection[1][1]);		// Vulkan 用に Y を反転しているので、元の正の値に戻す
+	// perspectiveRH_ZO の [2][2] = f / (n - f), [3][2] = -f n / (f - n) から near と far を求める
+	float A = m_Projection[2][2];
+	float B = m_Projection[3][2];
+	params.znear = B / A;
+	params.zfar = B / (A + 1.0f);
+	params.pyramidWidth = (float)m_nPyramidWidth;
+	params.pyramidHeight = (float)m_nPyramidHeight;
+	params.objectCount = m_nObjectCount;
+	params.pass = (uint32_t)pass;
+	params.modelMask = 0;
+	for (int nType = 0; nType < MDK_MODEL_COUNT; nType++)
+	{
+		if (m_models[nType].bLoaded && m_models[nType].bVisible)
+		{
+			params.modelMask |= 1u << nType;
+		}
+	}
+	params.occlusionEnabled = m_bOcclusion ? 1 : 0;
+
+	vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_cullPipeline);
+	vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_cullPipelineLayout, 0, 1, &m_cullSets[pass], 0, NULL);
+	vkCmdPushConstants(commandBuffer, m_cullPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
+	vkCmdDispatch(commandBuffer, (m_nObjectCount + CULL_GROUP_SIZE - 1) / CULL_GROUP_SIZE, 1, 1);
+
+	// 書いた間接描画コマンドを、この後の描画で読む
+	VkMemoryBarrier barrier = {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+	vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+}
+
+// early パスの深度バッファから深度ピラミッドを作る (レンダーパスの外で呼ぶ)
+void CMDKScene::BuildDepthPyramid(VkCommandBuffer commandBuffer)
+{
+	if (!m_bOcclusion || m_pyramidImage == VK_NULL_HANDLE)
+	{
+		return;
+	}
+
+	vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_reducePipeline);
+	for (uint32_t i = 0; i < m_nPyramidLevels; i++)
+	{
+		uint32_t nWidth = (std::max)(1u, m_nPyramidWidth >> i);
+		uint32_t nHeight = (std::max)(1u, m_nPyramidHeight >> i);
+		glm::vec2 size((float)nWidth, (float)nHeight);
+
+		vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_reducePipelineLayout, 0, 1, &m_reduceSets[i], 0, NULL);
+		vkCmdPushConstants(commandBuffer, m_reducePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), &size);
+		vkCmdDispatch(commandBuffer, (nWidth + REDUCE_GROUP_SIZE - 1) / REDUCE_GROUP_SIZE, (nHeight + REDUCE_GROUP_SIZE - 1) / REDUCE_GROUP_SIZE, 1);
+
+		// このミップを、次のミップの作成と late パスのカリングで読む
+		VkImageMemoryBarrier barrier = {};
+		barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+		barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image = m_pyramidImage;
+		barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i, 1, 0, 1 };
+		vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+	}
+}
+
+// pass の間接描画コマンドで描く (レンダーパスの中で呼ぶ)。テクスチャごとに 1 回の vkCmdDrawIndexedIndirect
+void CMDKScene::Draw(VkCommandBuffer commandBuffer, VkExtent2D extent, MDKRenderPass pass)
 {
 	// Use our shader (どのモデルも同じシェーダーで描く)
 	vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline);
@@ -1268,38 +1913,37 @@ void CMDKScene::Draw(VkCommandBuffer commandBuffer, VkExtent2D extent)
 	VkRect2D scissor = { { 0, 0 }, extent };
 	vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
 
-	for (const MDKModel& model : m_models)
+	VkDeviceSize offset = 0;
+	vkCmdBindVertexBuffers(commandBuffer, 0, 1, &m_vertexBuffer.buffer, &offset);
+	vkCmdBindIndexBuffer(commandBuffer, m_indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+
+	const uint32_t nStride = sizeof(VkDrawIndexedIndirectCommand);
+	VkBuffer indirectBuffer = m_indirectBuffers[pass].buffer;
+	for (const MDKBatch& batch : m_batches)
 	{
-		if (!model.bLoaded || !model.bVisible)
+		// SceneUniforms, myTextureSampler and Objects
+		vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &m_textures[batch.nTexture].descriptorSet, 0, NULL);
+
+		VkDeviceSize nOffset = (VkDeviceSize)batch.nFirstObject * nStride;
+		uint32_t nRemaining = batch.nObjectCount;
+		if (m_context.bMultiDrawIndirect)
 		{
-			continue;
+			// 1 回で描ける数 (maxDrawIndirectCount) を超える場合は分けて呼ぶ
+			while (nRemaining > 0)
+			{
+				uint32_t nCount = (std::min)(nRemaining, m_context.nMaxDrawIndirectCount);
+				vkCmdDrawIndexedIndirect(commandBuffer, indirectBuffer, nOffset, nCount, nStride);
+				nOffset += (VkDeviceSize)nCount * nStride;
+				nRemaining -= nCount;
+			}
 		}
-
-		vkCmdBindIndexBuffer(commandBuffer, model.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-		uint32_t nBoundVertexBuffer = UINT32_MAX;
-		uint32_t nBoundTexture = UINT32_MAX;
-		for (const MDKDrawItem& item : model.items)
+		else
 		{
-			// 同じ頂点バッファやテクスチャが続くときは、バインドし直さない
-			if (item.nVertexBuffer != nBoundVertexBuffer)
+			// multiDrawIndirect が使えなければ 1 つずつ呼ぶ
+			for (uint32_t i = 0; i < nRemaining; i++)
 			{
-				VkDeviceSize offset = 0;
-				vkCmdBindVertexBuffers(commandBuffer, 0, 1, &model.vertexBuffers[item.nVertexBuffer].buffer, &offset);
-				nBoundVertexBuffer = item.nVertexBuffer;
+				vkCmdDrawIndexedIndirect(commandBuffer, indirectBuffer, nOffset + (VkDeviceSize)i * nStride, 1, nStride);
 			}
-			if (item.nTexture != nBoundTexture)
-			{
-				// SceneUniforms and myTextureSampler
-				vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &m_textures[item.nTexture].descriptorSet, 0, NULL);
-				nBoundTexture = item.nTexture;
-			}
-
-			DrawConstants constants;
-			constants.M = item.Model;
-			constants.BaseColor = item.BaseColor;
-			vkCmdPushConstants(commandBuffer, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants), &constants);
-
-			vkCmdDrawIndexed(commandBuffer, item.nIndexCount, 1, item.nFirstIndex, 0, 0);
 		}
 	}
 }
@@ -1307,10 +1951,49 @@ void CMDKScene::Draw(VkCommandBuffer commandBuffer, VkExtent2D extent)
 void CMDKScene::Term()
 {
 	VkDevice device = m_context.device;
+	if (device == VK_NULL_HANDLE)
+	{
+		return;
+	}
+
+	DestroyDepthPyramid();
+	vkDestroyPipeline(device, m_cullPipeline, NULL);
+	vkDestroyPipelineLayout(device, m_cullPipelineLayout, NULL);
+	vkDestroyDescriptorSetLayout(device, m_cullSetLayout, NULL);
+	vkDestroyPipeline(device, m_reducePipeline, NULL);
+	vkDestroyPipelineLayout(device, m_reducePipelineLayout, NULL);
+	vkDestroyDescriptorSetLayout(device, m_reduceSetLayout, NULL);
+	vkDestroySampler(device, m_reduceSampler, NULL);
+	m_cullPipeline = VK_NULL_HANDLE;
+	m_cullPipelineLayout = VK_NULL_HANDLE;
+	m_cullSetLayout = VK_NULL_HANDLE;
+	m_reducePipeline = VK_NULL_HANDLE;
+	m_reducePipelineLayout = VK_NULL_HANDLE;
+	m_reduceSetLayout = VK_NULL_HANDLE;
+	m_reduceSampler = VK_NULL_HANDLE;
+
+	if (m_pStats != NULL)
+	{
+		vkUnmapMemory(device, m_statsBuffer.memory);
+		m_pStats = NULL;
+	}
+	DestroyBuffer(&m_vertexBuffer);
+	DestroyBuffer(&m_indexBuffer);
+	DestroyBuffer(&m_objectBuffer);
+	for (int i = 0; i < MDK_PASS_COUNT; i++)
+	{
+		DestroyBuffer(&m_indirectBuffers[i]);
+	}
+	DestroyBuffer(&m_visibilityBuffer);
+	DestroyBuffer(&m_statsBuffer);
+	m_batches.clear();
+	m_nObjectCount = 0;
 	for (MDKModel& model : m_models)
 	{
-		DestroyModel(&model);
+		model.items.clear();
+		model.bLoaded = false;
 	}
+
 	for (MDKTexture& texture : m_textures)
 	{
 		vkDestroyImageView(device, texture.view, NULL);

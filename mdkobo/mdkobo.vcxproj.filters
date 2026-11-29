@@ -51,6 +51,12 @@
     </None>
   </ItemGroup>
   <ItemGroup>
+    <CustomBuild Include="res\cull.comp">
+      <Filter>リソース ファイル</Filter>
+    </CustomBuild>
+    <CustomBuild Include="res\depthreduce.comp">
+      <Filter>リソース ファイル</Filter>
+    </CustomBuild>
     <CustomBuild Include="res\scene.frag">
       <Filter>リソース ファイル</Filter>
     </CustomBuild>

@@ -6,6 +6,7 @@ layout(location = 1) in vec3 Position_worldspace;
 layout(location = 2) in vec3 Normal_cameraspace;
 layout(location = 3) in vec3 EyeDirection_cameraspace;
 layout(location = 4) in vec3 LightDirection_cameraspace;
+layout(location = 5) flat in vec4 BaseColor;
 
 // Ouput data
 layout(location = 0) out vec4 color;
@@ -17,11 +18,6 @@ layout(binding = 0) uniform SceneUniforms {
 	vec3 LightPosition_worldspace;
 };
 
-// Values that change for each draw (model matrix and material color).
-layout(push_constant) uniform DrawConstants {
-	mat4 M;
-	vec4 BaseColor;
-};
 layout(binding = 1) uniform sampler2D myTextureSampler;
 
 void main(){

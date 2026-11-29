@@ -33,6 +33,7 @@ private:
 	void ResetFrameRate();
 	VkPresentModeKHR ChoosePresentMode();
 	void ToggleVSync();
+	void ToggleOcclusionCulling();
 
 	// マウスによるビュー操作 (Tutorial10 の controls.cpp から移植)
 	void InitializeVP();
@@ -55,7 +56,13 @@ private:
 	VkQueue m_queue;
 	VkSurfaceFormatKHR m_surfaceFormat;
 	VkFormat m_depthFormat;
-	VkRenderPass m_renderPass;
+	VkRenderPass m_renderPass;			// early パス : 色と深度をクリアして描く
+	VkRenderPass m_renderPassLate;		// late パス : early パスの結果に続けて描く
+
+	// デバイスで使える機能 (CMDKScene に渡す)
+	bool m_bMultiDrawIndirect;
+	uint32_t m_nMaxDrawIndirectCount;
+	bool m_bSamplerMinMax;
 	VkCommandPool m_commandPool;
 	VkCommandBuffer m_commandBuffer;
 	VkSemaphore m_imageAvailable;
@@ -95,6 +102,12 @@ private:
 	// 垂直同期 (V キーで切り替える)。OFF のときは MAILBOX、なければ IMMEDIATE を使う
 	bool m_bVSync;
 	VkPresentModeKHR m_presentMode;		// 今のスワップチェーンで使っている表示モード
+
+	// カリングの結果 (タイトルバーに表示する)
+	uint32_t m_nStatObjects;
+	uint32_t m_nStatDrawn;
+	uint32_t m_nStatOccluded;
+	uint32_t m_nStatTriangles;
 
 	int m_nWidth;
 	int m_nHeight;

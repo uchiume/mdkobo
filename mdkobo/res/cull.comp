@@ -1,0 +1,175 @@
+#version 450
+
+// GPU culling for the two-pass occlusion culling.
+//
+// pass 0 (early) : draw the objects that were visible in the previous frame.
+// pass 1 (late)  : test every object against the depth pyramid built from the
+//                  early pass, draw the visible objects that were not drawn in
+//                  the early pass, and remember the visibility for the next frame.
+//
+// Each object has its own VkDrawIndexedIndirectCommand slot (draws[i]), and
+// instanceCount is 1 to draw it or 0 to skip it. firstInstance is the object
+// index, which the vertex shader reads as gl_InstanceIndex.
+
+layout(local_size_x = 64) in;
+
+struct ObjectData {
+	mat4 M;
+	vec4 BaseColor;
+	vec4 Sphere;		// bounding sphere in world space (xyz = center, w = radius)
+	uvec4 Draw;		// indexCount, firstIndex, vertexOffset, model type
+};
+
+// Same layout as VkDrawIndexedIndirectCommand
+struct DrawCommand {
+	uint indexCount;
+	uint instanceCount;
+	uint firstIndex;
+	int vertexOffset;
+	uint firstInstance;
+};
+
+layout(std430, binding = 0) readonly buffer Objects {
+	ObjectData objects[];
+};
+
+layout(std430, binding = 1) writeonly buffer Draws {
+	DrawCommand draws[];
+};
+
+// 1 if the object was visible at the end of the previous frame
+layout(std430, binding = 2) buffer Visibility {
+	uint visibility[];
+};
+
+// Statistics, read back by the CPU
+layout(std430, binding = 3) buffer Stats {
+	uint statDrawnEarly;
+	uint statDrawnLate;
+	uint statOccluded;
+	uint statTriangles;
+};
+
+// Depth pyramid (each texel holds the farthest depth of its area; sampled with a MAX reduction sampler)
+layout(binding = 4) uniform sampler2D depthPyramid;
+
+layout(push_constant) uniform CullParams {
+	mat4 View;
+	float P00;			// Projection[0][0]
+	float P11;			// abs(Projection[1][1])
+	float znear;
+	float zfar;
+	float pyramidWidth;
+	float pyramidHeight;
+	uint objectCount;
+	uint pass;			// 0 : early, 1 : late
+	uint modelMask;		// bit n : model type n is shown
+	uint occlusionEnabled;
+};
+
+// 2D Polyhedral Bounds of a Clipped, Perspective-Projected 3D Sphere (Mara & McGuire 2013),
+// as used in niagara. C is in view space with +z pointing forward.
+// Returns the bounds in texture coordinates (0..1, y down).
+void projectSphere(vec3 C, float r, out vec4 aabb)
+{
+	vec3 cr = C * r;
+	float czr2 = C.z * C.z - r * r;
+
+	float vx = sqrt(C.x * C.x + czr2);
+	float minx = (vx * C.x - cr.z) / (vx * C.z + cr.x);
+	float maxx = (vx * C.x + cr.z) / (vx * C.z - cr.x);
+
+	float vy = sqrt(C.y * C.y + czr2);
+	float miny = (vy * C.y - cr.z) / (vy * C.z + cr.y);
+	float maxy = (vy * C.y + cr.z) / (vy * C.z - cr.y);
+
+	aabb = vec4(minx * P00, miny * P11, maxx * P00, maxy * P11);
+	// NDC (y up) -> texture coordinates (y down)
+	aabb = aabb.xwzy * vec4(0.5, -0.5, 0.5, -0.5) + vec4(0.5);
+}
+
+bool isOccluded(vec4 sphere)
+{
+	vec3 c = (View * vec4(sphere.xyz, 1.0)).xyz;
+	vec3 C = vec3(c.x, c.y, -c.z);		// right-handed view space looks down -z
+	float r = sphere.w;
+
+	// The sphere crosses the near plane (or is behind the camera): cannot be tested
+	if (C.z - r < znear)
+	{
+		return false;
+	}
+
+	vec4 aabb;
+	projectSphere(C, r, aabb);
+
+	// Only the part on the screen matters. Off-screen objects are not culled here
+	// (that is the job of frustum culling, which is not implemented yet).
+	aabb = clamp(aabb, vec4(0.0), vec4(1.0));
+	if (aabb.x >= aabb.z || aabb.y >= aabb.w)
+	{
+		return false;
+	}
+
+	// Choose the mip level where the rectangle is at most 2x2 texels, and read the
+	// farthest depth of that area (the sampler takes the MAX of the 2x2 texels).
+	float width = (aabb.z - aabb.x) * pyramidWidth;
+	float height = (aabb.w - aabb.y) * pyramidHeight;
+	float level = floor(log2(max(width, height)));
+	float depth = textureLod(depthPyramid, (aabb.xy + aabb.zw) * 0.5, level).x;
+
+	// Depth of the nearest point of the sphere (perspectiveRH_ZO : 0 at near, 1 at far)
+	float d = C.z - r;
+	float depthSphere = zfar * (d - znear) / (d * (zfar - znear));
+
+	return depthSphere > depth;
+}
+
+void main()
+{
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= objectCount)
+	{
+		return;
+	}
+
+	ObjectData object = objects[i];
+	bool modelShown = (modelMask & (1u << object.Draw.w)) != 0u;
+	bool drawnEarly = occlusionEnabled != 0u && modelShown && visibility[i] != 0u;
+
+	bool draw;
+	if (pass == 0u)
+	{
+		draw = drawnEarly;
+	}
+	else
+	{
+		bool visible = modelShown;
+		if (visible && occlusionEnabled != 0u && isOccluded(object.Sphere))
+		{
+			visible = false;
+			atomicAdd(statOccluded, 1u);
+		}
+		draw = visible && !drawnEarly;
+		visibility[i] = visible ? 1u : 0u;
+	}
+
+	draws[i].indexCount = object.Draw.x;
+	draws[i].instanceCount = draw ? 1u : 0u;
+	draws[i].firstIndex = object.Draw.y;
+	draws[i].vertexOffset = int(object.Draw.z);
+	draws[i].firstInstance = i;
+
+	if (draw)
+	{
+		if (pass == 0u)
+		{
+			atomicAdd(statDrawnEarly, 1u);
+		}
+		else
+		{
+			atomicAdd(statDrawnLate, 1u);
+		}
+		atomicAdd(statTriangles, object.Draw.x / 3u);
+	}
+}

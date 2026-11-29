@@ -1,0 +1,27 @@
+#version 450
+
+// Builds one mip level of the depth pyramid (Hi-Z).
+// inImage is the depth buffer (for level 0) or the previous mip level, sampled
+// with a MAX reduction sampler, so one bilinear sample returns the farthest depth
+// of the 2x2 texels around the sample point.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D inImage;
+layout(binding = 1, r32f) uniform writeonly image2D outImage;
+
+layout(push_constant) uniform ReduceParams {
+	vec2 outSize;
+};
+
+void main()
+{
+	uvec2 pos = gl_GlobalInvocationID.xy;
+	if (pos.x >= uint(outSize.x) || pos.y >= uint(outSize.y))
+	{
+		return;
+	}
+
+	float depth = texture(inImage, (vec2(pos) + vec2(0.5)) / outSize).x;
+	imageStore(outImage, ivec2(pos), vec4(depth));
+}

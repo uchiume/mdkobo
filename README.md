@@ -6,7 +6,7 @@ It shows a textured cube (OBJ format) that is embedded in the executable as a re
 
 ## Features
 
-- Plain Win32 API and Vulkan 1.0 (no framework)
+- Plain Win32 API and Vulkan 1.1 (no framework)
 - Built-in cube model
   - The model (OBJ), texture (TGA), and shaders are embedded in the executable as resources
   - Loads OBJ models, merges duplicate vertices, and draws them with an index buffer (triangle and quad faces; quads are split into two triangles)
@@ -16,17 +16,28 @@ It shows a textured cube (OBJ format) that is embedded in the executable as a re
   - Triangle strips and fans are converted to triangle lists
   - Vertex data shared by several primitives is read once and uploaded to the GPU once
   - Each node is drawn with its world matrix, and each primitive with its material's base color
-- Both models use the same shaders and pipeline. The model matrix and base color are passed as push constants
+- GPU-driven rendering
+  - The vertices and indices of all models are stored in one vertex buffer and one index buffer in device-local memory
+  - Per-object data (model matrix, base color, bounding sphere, draw range) is stored in a storage buffer and read by the vertex shader through `gl_InstanceIndex`
+  - A compute shader writes the indirect draw commands, and the objects are drawn with one `vkCmdDrawIndexedIndirect` per texture (`multiDrawIndirect`)
+  - Both models use the same shaders and pipeline
+- Two-pass occlusion culling on the GPU (see [Occlusion culling](#occlusion-culling))
 - Models are drawn at the positions and sizes stored in the model data (they may overlap)
 - GLSL shaders are compiled to SPIR-V at build time
 - Mouse controls to orbit the camera around a target point, move (pan) the target point, and zoom in and out
-- Frame rate display in the title bar, and a key to turn vertical sync on or off
+- Frame rate and culling statistics in the title bar, and keys to turn vertical sync and occlusion culling on or off
 - Handles window resizing and minimizing (the swapchain is recreated, and the aspect ratio follows the window)
 
 ## Requirements
 
 - Windows 10 / 11 (x64)
-- A GPU and driver that support Vulkan
+- A GPU and driver that support Vulkan 1.1 with these features:
+
+| Feature | Required | Notes |
+| --- | --- | --- |
+| `drawIndirectFirstInstance` | Yes | The object index is passed as `firstInstance` of each indirect draw. The program stops with an error if it is not supported |
+| `multiDrawIndirect` | No | Without it, the indirect draws are issued one at a time |
+| `VK_EXT_sampler_filter_minmax` (for `D32_SFLOAT` and `R32_SFLOAT`) | No | Needed to build the depth pyramid. Without it, occlusion culling is not available (`Occlusion N/A` in the title bar) |
 
 ## Build prerequisites
 
@@ -129,17 +140,36 @@ Close the window to exit.
 | Drag with the middle button | Move the target point across the screen (pan). The point under the cursor follows the cursor |
 | Mouse wheel | Move the camera closer to or farther from the target point (the field of view stays at 45°) |
 | `V` key | Turn vertical sync on or off (on at startup) |
+| `O` key | Turn occlusion culling on or off (on at startup when supported) |
 
-### Frame rate
+### Title bar
 
-The title bar shows the frame rate and the frame time, averaged every 0.5 seconds, together with the vertical sync state and the present mode in use. For example:
+The title bar shows the frame rate and the frame time, averaged every 0.5 seconds, the vertical sync state and the present mode in use, and the occlusion culling statistics of the previous frame. For example:
 
 ```
-MDKOBO - 60.0 fps (16.68 ms) - VSync ON (FIFO)
+MDKOBO - 60.0 fps (16.68 ms) - VSync ON (FIFO) - Occlusion ON: 393/747 drawn, 353 occluded, 0.42M tris
 ```
+
+| Item | Meaning |
+| --- | --- |
+| `393/747 drawn` | Objects drawn / all objects (an object is one primitive of one node; the built-in cube is one object) |
+| `353 occluded` | Objects that were hidden behind other objects and were not drawn |
+| `0.42M tris` | Triangles drawn |
 
 - With vertical sync on, the swapchain uses `FIFO`, so the frame rate is limited to the display's refresh rate.
 - With vertical sync off, the swapchain uses `MAILBOX` if available, otherwise `IMMEDIATE` (which may show tearing), so the frame rate shows how fast the scene can be drawn. The CPU and GPU then run at full load, so turn vertical sync back on when you finish measuring.
+
+### Occlusion culling
+
+Objects that are hidden behind other objects are not drawn. The test runs on the GPU in two passes every frame, so objects do not pop in late when the camera moves:
+
+1. **Early pass:** a compute shader selects the objects that were visible in the previous frame, and they are drawn.
+2. **Depth pyramid:** a compute shader builds a depth pyramid (Hi-Z) from the depth buffer of the early pass. Each texel holds the farthest depth of its area (a `MAX` reduction sampler from `VK_EXT_sampler_filter_minmax`).
+3. **Late pass:** a compute shader projects the bounding sphere of every object with the current camera and compares it with the depth pyramid. The visible objects that were not drawn in the early pass are drawn, and the visibility is stored for the next frame.
+
+The test is conservative: an object is culled only when its whole bounding sphere is behind the depth pyramid, so the image is the same as with culling off. Objects whose bounding sphere crosses the near plane are always drawn.
+
+With `jet10.gltf` (747 objects, 0.59 million triangles), 353 objects were culled from the initial view, and the triangles drawn went down to 0.42 million. On a GeForce GT 1030, the frame time did not change at this size (about 1.8 ms with culling on or off), because the hidden parts were already cheap to reject by the depth test and the culling has a small fixed cost. The benefit is expected for much larger models, where vertex processing takes most of the frame time.
 
 ### Using the Vulkan validation layer
 
@@ -152,15 +182,23 @@ set VK_KHRONOS_VALIDATION_LOG_FILENAME=%CD%\validation.txt
 x64\Debug\mdkobo.exe
 ```
 
+To also check the synchronization (barriers), add:
+
+```bat
+set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
+```
+
 ## Source overview
 
 | File | Contents |
 | --- | --- |
 | `mdkobo\mdkobo.cpp` | Entry point (takes the mode and the glTF file name from the command line) and message loop |
-| `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls, Vulkan device, swapchain (with vertical sync switching), frame rendering, and frame rate display |
-| `mdkobo\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into GPU buffers, textures, pipeline, and drawing. Each model can be shown or hidden with `SetModelVisible` |
+| `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls, Vulkan device, swapchain (with vertical sync switching), the early and late render passes, frame recording, and the title bar display |
+| `mdkobo\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid, and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information, model, texture, shaders) |
 | `mdkobo\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time) |
+| `mdkobo\res\cull.comp` | Compute shader for the early and late culling passes. It writes the indirect draw commands |
+| `mdkobo\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
 | `mdkobo\res\cube.txt` | Cube model (OBJ format, with a `.txt` extension) |
 | `mdkobo\res\Cube.tga` | Cube texture |
 | `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF with the glTF SDK and returns materials, meshes, shared vertex data, and nodes as plain structures, so that `mdkobo` does not need to link the glTF SDK |
@@ -174,7 +212,9 @@ x64\Debug\mdkobo.exe
 - Texture mipmaps are not generated.
 - The built-in OBJ loader uses 16-bit indices, so OBJ models with more than 65,536 unique vertices are not displayed correctly.
 - The initial camera position and the light are fixed in the code.
+- Frustum culling and level of detail (LOD, including `MSFT_lod`) are not implemented yet. Objects outside the screen are still drawn.
+- Every object has its own indirect draw command, and culled objects are issued with `instanceCount = 0`. The commands are not compacted (for example with `vkCmdDrawIndexedIndirectCount`).
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE). Some parts are based on code from [opengl-tutorial.org](https://www.opengl-tutorial.org/); see [LICENSE](LICENSE) for details. The Microsoft glTF SDK is used under the MIT License and is not included in this repository.
+This project is licensed under the [MIT License](LICENSE). Some parts are based on code from [opengl-tutorial.org](https://www.opengl-tutorial.org/) and [niagara](https://github.com/zeux/niagara); see [LICENSE](LICENSE) for details. The Microsoft glTF SDK is used under the MIT License and is not included in this repository.

@@ -37,6 +37,14 @@ License, Version 2):
     computeMatricesFromInputs, and related functions) in mdkobo/mdkview.cpp
     (based on common/controls.cpp)
 
+Parts of this software are based on code from niagara
+(https://github.com/zeux/niagara), which is distributed under the MIT License,
+Copyright (c) 2018 Arseny Kapoulkine:
+
+  - projectSphere() in mdkobo/res/cull.comp (sphere projection for occlusion
+    culling, after "2D Polyhedral Bounds of a Clipped, Perspective-Projected
+    3D Sphere" by Mara and McGuire, 2013)
+
 The following are not included in this repository and are used under their
 own licenses:
 

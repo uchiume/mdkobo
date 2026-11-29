@@ -20,6 +20,10 @@ CMDKView::CMDKView()
 	, m_surfaceFormat()
 	, m_depthFormat(VK_FORMAT_D32_SFLOAT)
 	, m_renderPass(VK_NULL_HANDLE)
+	, m_renderPassLate(VK_NULL_HANDLE)
+	, m_bMultiDrawIndirect(false)
+	, m_nMaxDrawIndirectCount(1)
+	, m_bSamplerMinMax(false)
 	, m_commandPool(VK_NULL_HANDLE)
 	, m_commandBuffer(VK_NULL_HANDLE)
 	, m_imageAvailable(VK_NULL_HANDLE)
@@ -46,6 +50,10 @@ CMDKView::CMDKView()
 	, m_nFrames(0)
 	, m_bVSync(true)
 	, m_presentMode(VK_PRESENT_MODE_FIFO_KHR)
+	, m_nStatObjects(0)
+	, m_nStatDrawn(0)
+	, m_nStatOccluded(0)
+	, m_nStatTriangles(0)
 	, m_nWidth(0)
 	, m_nHeight(0)
 {
@@ -109,9 +117,16 @@ LRESULT CALLBACK CMDKView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 		}
 		break;
 	case WM_KEYDOWN:
-		if (wParam == 'V' && !(lParam & 0x40000000))	// 押しっぱなしの自動リピートは無視する
+		if (!(lParam & 0x40000000))	// 押しっぱなしの自動リピートは無視する
 		{
-			thisPtr->ToggleVSync();
+			if (wParam == 'V')
+			{
+				thisPtr->ToggleVSync();
+			}
+			else if (wParam == 'O')
+			{
+				thisPtr->ToggleOcclusionCulling();
+			}
 		}
 		break;
 	case WM_MOUSEWHEEL:
@@ -191,7 +206,7 @@ bool CMDKView::InitVulkan()
 	VkApplicationInfo appInfo = {};
 	appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
 	appInfo.pApplicationName = "MDKOBO";
-	appInfo.apiVersion = VK_API_VERSION_1_0;
+	appInfo.apiVersion = VK_API_VERSION_1_1;	// VK_EXT_sampler_filter_minmax が使う vkGetPhysicalDeviceProperties2 は 1.1 から標準
 	VkInstanceCreateInfo instanceInfo = {};
 	instanceInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
 	instanceInfo.pApplicationInfo = &appInfo;
@@ -252,13 +267,57 @@ bool CMDKView::InitVulkan()
 	queueInfo.queueFamilyIndex = m_nQueueFamily;
 	queueInfo.queueCount = 1;
 	queueInfo.pQueuePriorities = &fPriority;
-	const char* deviceExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+	// GPU 主導の描画 : 物体の番号を firstInstance で渡すので drawIndirectFirstInstance は必須。
+	// multiDrawIndirect があれば 1 回の vkCmdDrawIndexedIndirect でまとめて描く
+	VkPhysicalDeviceFeatures supported = {};
+	vkGetPhysicalDeviceFeatures(m_physicalDevice, &supported);
+	if (!supported.drawIndirectFirstInstance)
+	{
+		::MessageBox(m_hWnd, L"This GPU does not support drawIndirectFirstInstance.", L"MDKOBO", MB_OK | MB_ICONERROR);
+		return false;
+	}
+	VkPhysicalDeviceFeatures enabledFeatures = {};
+	enabledFeatures.drawIndirectFirstInstance = VK_TRUE;
+	enabledFeatures.multiDrawIndirect = supported.multiDrawIndirect;
+	m_bMultiDrawIndirect = supported.multiDrawIndirect == VK_TRUE;
+	VkPhysicalDeviceProperties deviceProperties;
+	vkGetPhysicalDeviceProperties(m_physicalDevice, &deviceProperties);
+	m_nMaxDrawIndirectCount = m_bMultiDrawIndirect ? deviceProperties.limits.maxDrawIndirectCount : 1;
+
+	// オクルージョンカリングの深度ピラミッドには MAX リダクションのサンプラー (VK_EXT_sampler_filter_minmax) が要る。
+	// 深度バッファ (D32) とピラミッド (R32) の両方で使えるときだけ有効にする
+	uint32_t nExtCount = 0;
+	vkEnumerateDeviceExtensionProperties(m_physicalDevice, NULL, &nExtCount, NULL);
+	std::vector<VkExtensionProperties> extensions(nExtCount);
+	vkEnumerateDeviceExtensionProperties(m_physicalDevice, NULL, &nExtCount, extensions.data());
+	bool bMinMaxExtension = false;
+	for (const VkExtensionProperties& extension : extensions)
+	{
+		if (strcmp(extension.extensionName, VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME) == 0)
+		{
+			bMinMaxExtension = true;
+		}
+	}
+	VkFormatProperties depthProps, pyramidProps;
+	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_depthFormat, &depthProps);
+	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, VK_FORMAT_R32_SFLOAT, &pyramidProps);
+	m_bSamplerMinMax = bMinMaxExtension
+		&& (depthProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT_EXT)
+		&& (pyramidProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT_EXT)
+		&& (pyramidProps.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+
+	std::vector<const char*> deviceExtensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+	if (m_bSamplerMinMax)
+	{
+		deviceExtensions.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
+	}
 	VkDeviceCreateInfo deviceInfo = {};
 	deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	deviceInfo.queueCreateInfoCount = 1;
 	deviceInfo.pQueueCreateInfos = &queueInfo;
-	deviceInfo.enabledExtensionCount = 1;
-	deviceInfo.ppEnabledExtensionNames = deviceExtensions;
+	deviceInfo.enabledExtensionCount = (uint32_t)deviceExtensions.size();
+	deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
+	deviceInfo.pEnabledFeatures = &enabledFeatures;
 	if (vkCreateDevice(m_physicalDevice, &deviceInfo, NULL, &m_device) != VK_SUCCESS)
 	{
 		return false;
@@ -284,7 +343,10 @@ bool CMDKView::InitVulkan()
 		}
 	}
 
-	// Render pass : 色と深度を毎回クリアする
+	// Render pass : 1 フレームを 2 つのレンダーパスで描く (2 パスのオクルージョンカリング)
+	//   early : 色と深度をクリアして、前のフレームで見えていた物体を描く。深度は深度ピラミッドの作成で読む
+	//   late  : early の色と深度に続けて、新しく見えるようになった物体を描いて表示する
+	// 2 つは添付の形式が同じなので互換性があり、同じフレームバッファとパイプラインを使える
 	VkAttachmentDescription attachments[2] = {};
 	attachments[0].format = m_surfaceFormat.format;
 	attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -293,15 +355,15 @@ bool CMDKView::InitVulkan()
 	attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 	attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	attachments[1].format = m_depthFormat;
 	attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
 	attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 	attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;	// 深度ピラミッドの作成で読む
 	VkAttachmentReference colorRef = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
 	VkAttachmentReference depthRef = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
 	VkSubpassDescription subpass = {};
@@ -309,22 +371,48 @@ bool CMDKView::InitVulkan()
 	subpass.colorAttachmentCount = 1;
 	subpass.pColorAttachments = &colorRef;
 	subpass.pDepthStencilAttachment = &depthRef;
-	VkSubpassDependency dependency = {};
-	dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
-	dependency.dstSubpass = 0;
-	dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-	dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-	dependency.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-	dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+	// 互換性のため、early と late は同じ依存関係にする (レンダーパスの互換性には依存関係の一致も必要)
+	//   前 : 前の描画 (色・深度の書き込み) と深度ピラミッドの作成 (深度の読み込み) が終わってから描く
+	//   後 : 深度の書き込みが終わってから深度ピラミッドを作る
+	VkSubpassDependency dependencies[2] = {};
+	dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+	dependencies[0].dstSubpass = 0;
+	dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
+		| VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	dependencies[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+		| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	dependencies[1].srcSubpass = 0;
+	dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+	// 色の書き込みも含める (終わりのレイアウト変更 (late では表示用への変更) を、書き込みの後にするため)
+	dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	dependencies[1].dstStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 	VkRenderPassCreateInfo renderPassInfo = {};
 	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
 	renderPassInfo.attachmentCount = 2;
 	renderPassInfo.pAttachments = attachments;
 	renderPassInfo.subpassCount = 1;
 	renderPassInfo.pSubpasses = &subpass;
-	renderPassInfo.dependencyCount = 1;
-	renderPassInfo.pDependencies = &dependency;
+	renderPassInfo.dependencyCount = 2;
+	renderPassInfo.pDependencies = dependencies;
 	if (vkCreateRenderPass(m_device, &renderPassInfo, NULL, &m_renderPass) != VK_SUCCESS)
+	{
+		return false;
+	}
+
+	// late : early の結果を読み込んで続けて描き、表示用のレイアウトにする
+	attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	attachments[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachments[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	if (vkCreateRenderPass(m_device, &renderPassInfo, NULL, &m_renderPassLate) != VK_SUCCESS)
 	{
 		return false;
 	}
@@ -366,13 +454,15 @@ bool CMDKView::InitVulkan()
 	}
 	InitializeVP();
 
-	MDKVulkanContext context = { m_physicalDevice, m_device, m_queue, m_commandPool, m_renderPass };
+	MDKVulkanContext context = { m_physicalDevice, m_device, m_queue, m_commandPool, m_renderPass,
+		m_bMultiDrawIndirect, m_nMaxDrawIndirectCount, m_bSamplerMinMax };
 	m_pScene = new CMDKScene();
 	if (m_szFile[0] != _T('\0'))
 	{
 		m_pScene->LoadglTF(m_szFile);
 	}
-	if (!m_pScene->Init(context, (int)m_extent.width, (int)m_extent.height))
+	if (!m_pScene->Init(context, (int)m_extent.width, (int)m_extent.height)
+		|| !m_pScene->SetDepthTarget(m_depthImage, m_depthImageView, m_extent))
 	{
 		return false;
 	}
@@ -400,6 +490,8 @@ void CMDKView::TermVulkan()
 		vkDestroySemaphore(m_device, m_imageAvailable, NULL);
 		vkDestroyCommandPool(m_device, m_commandPool, NULL);
 		vkDestroyRenderPass(m_device, m_renderPass, NULL);
+		vkDestroyRenderPass(m_device, m_renderPassLate, NULL);
+		m_renderPassLate = VK_NULL_HANDLE;
 		vkDestroyDevice(m_device, NULL);
 		m_inFlight = VK_NULL_HANDLE;
 		m_imageAvailable = VK_NULL_HANDLE;
@@ -483,7 +575,7 @@ bool CMDKView::CreateSwapchain()
 	imageInfo.arrayLayers = 1;
 	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 	imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-	imageInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	imageInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;	// 深度ピラミッドの作成で読む
 	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	if (vkCreateImage(m_device, &imageInfo, NULL, &m_depthImage) != VK_SUCCESS)
@@ -549,11 +641,21 @@ bool CMDKView::CreateSwapchain()
 		}
 	}
 
+	// 深度バッファが変わったので、シーンの深度ピラミッドを作り直す (最初は InitVulkan で設定する)
+	if (m_pScene != NULL && !m_pScene->SetDepthTarget(m_depthImage, m_depthImageView, m_extent))
+	{
+		return false;
+	}
+
 	return true;
 }
 
 void CMDKView::DestroySwapchain()
 {
+	if (m_pScene != NULL)
+	{
+		m_pScene->ReleaseDepthTarget();
+	}
 	for (VkSemaphore semaphore : m_renderFinished)
 	{
 		vkDestroySemaphore(m_device, semaphore, NULL);
@@ -643,6 +745,14 @@ void CMDKView::Draw()
 	}
 	vkResetFences(m_device, 1, &m_inFlight);
 
+	// 前のフレームのカリングの結果 (タイトルバーに表示する)
+	MDKCullStats stats;
+	m_pScene->GetCullStats(&stats);
+	m_nStatObjects = stats.nObjects;
+	m_nStatDrawn = stats.nDrawnEarly + stats.nDrawnLate;
+	m_nStatOccluded = stats.nOccluded;
+	m_nStatTriangles = stats.nTriangles;
+
 	// 前のフレームの描画は終わっているので、ユニフォームバッファを書き換えてよい
 	m_pScene->SetViewProjection(getViewMatrix(), getProjectionMatrix());
 
@@ -650,6 +760,15 @@ void CMDKView::Draw()
 	VkCommandBufferBeginInfo beginInfo = {};
 	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	vkBeginCommandBuffer(m_commandBuffer, &beginInfo);
+
+	// 2 パスのオクルージョンカリング
+	//   1. early のカリング : 前のフレームで見えていた物体を選ぶ
+	//   2. early のレンダーパス : 選んだ物体を描く (深度が埋まる)
+	//   3. 深度ピラミッドを作る
+	//   4. late のカリング : 全物体を深度ピラミッドで判定し、まだ描いていない見える物体を選ぶ
+	//   5. late のレンダーパス : 選んだ物体を描いて表示する
+	m_pScene->BeginFrame(m_commandBuffer);
+	m_pScene->Cull(m_commandBuffer, MDK_PASS_EARLY);
 
 	// Clear the screen
 	VkClearValue clearValues[2] = {};
@@ -663,10 +782,19 @@ void CMDKView::Draw()
 	renderPassBegin.clearValueCount = 2;
 	renderPassBegin.pClearValues = clearValues;
 	vkCmdBeginRenderPass(m_commandBuffer, &renderPassBegin, VK_SUBPASS_CONTENTS_INLINE);
-
-	m_pScene->Draw(m_commandBuffer, m_extent);
-
+	m_pScene->Draw(m_commandBuffer, m_extent, MDK_PASS_EARLY);
 	vkCmdEndRenderPass(m_commandBuffer);
+
+	m_pScene->BuildDepthPyramid(m_commandBuffer);
+	m_pScene->Cull(m_commandBuffer, MDK_PASS_LATE);
+
+	renderPassBegin.renderPass = m_renderPassLate;
+	renderPassBegin.clearValueCount = 0;
+	renderPassBegin.pClearValues = NULL;
+	vkCmdBeginRenderPass(m_commandBuffer, &renderPassBegin, VK_SUBPASS_CONTENTS_INLINE);
+	m_pScene->Draw(m_commandBuffer, m_extent, MDK_PASS_LATE);
+	vkCmdEndRenderPass(m_commandBuffer);
+
 	vkEndCommandBuffer(m_commandBuffer);
 
 	VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -732,6 +860,15 @@ void CMDKView::ToggleVSync()
 	ResetFrameRate();
 }
 
+void CMDKView::ToggleOcclusionCulling()
+{
+	if (m_pScene != NULL)
+	{
+		m_pScene->SetOcclusionCulling(!m_pScene->IsOcclusionCullingEnabled());
+	}
+	ResetFrameRate();
+}
+
 void CMDKView::ResetFrameRate()
 {
 	::QueryPerformanceCounter(&m_fpsStart);
@@ -761,9 +898,15 @@ void CMDKView::UpdateFrameRate()
 		{
 			pszMode = _T("IMMEDIATE");
 		}
-		TCHAR szTitle[128];
-		_stprintf_s(szTitle, _countof(szTitle), _T("MDKOBO - %.1f fps (%.2f ms) - VSync %s (%s)"),
-			m_nFrames / dElapsed, dElapsed * 1000.0 / m_nFrames, m_bVSync ? _T("ON") : _T("OFF"), pszMode);
+		const TCHAR* pszOcclusion = _T("N/A");
+		if (m_pScene != NULL && m_pScene->IsOcclusionCullingSupported())
+		{
+			pszOcclusion = m_pScene->IsOcclusionCullingEnabled() ? _T("ON") : _T("OFF");
+		}
+		TCHAR szTitle[256];
+		_stprintf_s(szTitle, _countof(szTitle), _T("MDKOBO - %.1f fps (%.2f ms) - VSync %s (%s) - Occlusion %s: %u/%u drawn, %u occluded, %.2fM tris"),
+			m_nFrames / dElapsed, dElapsed * 1000.0 / m_nFrames, m_bVSync ? _T("ON") : _T("OFF"), pszMode,
+			pszOcclusion, m_nStatDrawn, m_nStatObjects, m_nStatOccluded, m_nStatTriangles / 1000000.0);
 		::SetWindowText(m_hWnd, szTitle);
 		m_nFrames = 0;
 		m_fpsStart = now;

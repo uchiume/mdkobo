@@ -11,6 +11,7 @@ layout(location = 1) out vec3 Position_worldspace;
 layout(location = 2) out vec3 Normal_cameraspace;
 layout(location = 3) out vec3 EyeDirection_cameraspace;
 layout(location = 4) out vec3 LightDirection_cameraspace;
+layout(location = 5) flat out vec4 BaseColor;
 
 // Values that stay constant for the whole mesh.
 layout(binding = 0) uniform SceneUniforms {
@@ -19,13 +20,22 @@ layout(binding = 0) uniform SceneUniforms {
 	vec3 LightPosition_worldspace;
 };
 
-// Values that change for each draw (model matrix and material color).
-layout(push_constant) uniform DrawConstants {
+// Per-object data (model matrix, material color, ...). The object index is
+// passed as firstInstance of each indirect draw, so gl_InstanceIndex selects it.
+struct ObjectData {
 	mat4 M;
 	vec4 BaseColor;
+	vec4 Sphere;		// bounding sphere in world space (used by culling)
+	uvec4 Draw;		// indexCount, firstIndex, vertexOffset, model type (used by culling)
+};
+layout(std430, binding = 2) readonly buffer Objects {
+	ObjectData objects[];
 };
 
 void main(){
+
+	mat4 M = objects[gl_InstanceIndex].M;
+	BaseColor = objects[gl_InstanceIndex].BaseColor;
 
 	// Output position of the vertex, in clip space : P * V * M * position
 	gl_Position =  P * V * M * vec4(vertexPosition_modelspace,1);

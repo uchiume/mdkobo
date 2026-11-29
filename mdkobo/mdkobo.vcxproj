@@ -70,7 +70,7 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros">
-    <VulkanSDKDir>C:\VulkanSDK\1.4.357.0</VulkanSDKDir>
+    <VulkanSDKDir>$(VULKAN_SDK)</VulkanSDKDir>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
@@ -197,6 +197,10 @@
   <ItemGroup>
     <Image Include="res\mdkobo.ico" />
   </ItemGroup>
+  <!-- The Vulkan SDK installer sets the VULKAN_SDK environment variable -->
+  <Target Name="CheckVulkanSDK" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(VULKAN_SDK)' == ''" Text="The VULKAN_SDK environment variable is not set. Install the Vulkan SDK (https://vulkan.lunarg.com/) and restart Visual Studio." />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

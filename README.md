@@ -44,7 +44,7 @@ It shows a textured cube (OBJ format) that is embedded in the executable as a re
 | Prerequisite | Notes |
 | --- | --- |
 | Visual Studio 2022 | "Desktop development with C++" workload (toolset v143) |
-| [Vulkan SDK](https://vulkan.lunarg.com/) 1.4.357.0 | Expected at the default install path `C:\VulkanSDK\1.4.357.0` |
+| [Vulkan SDK](https://vulkan.lunarg.com/) (1.4.357.0 tested) | Found through the `VULKAN_SDK` environment variable, which the SDK installer sets |
 | [GLM](https://github.com/g-truc/glm) | Placed in `thirdparty\glm` next to this repository (see below) |
 | [Microsoft glTF SDK](https://github.com/microsoft/glTF-SDK) | Placed in `glTF-SDK` next to this repository and built for x64 Debug and Release (see below) |
 | [CMake](https://cmake.org/) | Needed to build the glTF SDK |
@@ -80,15 +80,17 @@ cmake --build Build --config Debug --target GLTFSDK
 cmake --build Build --config Release --target GLTFSDK
 ```
 
-### Changing the Vulkan SDK location
+### Vulkan SDK location
 
-If you installed a different version of the Vulkan SDK, or installed it somewhere else, change `VulkanSDKDir` in `mdkobo\mdkobo.vcxproj`:
+The project uses the Vulkan SDK in the folder given by the `VULKAN_SDK` environment variable (the include files, `vulkan-1.lib`, and `glslc.exe`). The Vulkan SDK installer sets this variable, so usually nothing has to be changed. In `mdkobo\mdkobo.vcxproj` it is used as:
 
 ```xml
 <PropertyGroup Label="UserMacros">
-  <VulkanSDKDir>C:\VulkanSDK\1.4.357.0</VulkanSDKDir>
+  <VulkanSDKDir>$(VULKAN_SDK)</VulkanSDKDir>
 </PropertyGroup>
 ```
+
+If the variable is not set, the build stops with the error "The VULKAN_SDK environment variable is not set". After installing the SDK or changing the variable, restart Visual Studio so that it sees the new value.
 
 ## Building
 

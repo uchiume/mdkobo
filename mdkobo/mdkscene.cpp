@@ -311,16 +311,15 @@ bool CMDKScene::CreateTexture(const unsigned char* pPixels, uint32_t nWidth, uin
 	return bResult;
 }
 
-// 頂点データ (位置, 法線, UV を並べたもの) ごとに頂点バッファを作り、インデックスバッファを 1 つ作る
+// 頂点データ (位置, 法線, UV を並べたもの) ごとに頂点バッファを作り、インデックスバッファを 1 つ作る。
+// 描画中は GPU が毎フレーム読むので、GPU 専用のメモリ (DEVICE_LOCAL) に置く
 bool CMDKScene::CreateModelBuffers(const std::vector<std::vector<float>>& vertices, const std::vector<uint32_t>& indices, MDKModel* pModel)
 {
-	VkMemoryPropertyFlags hostVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-
 	for (const std::vector<float>& data : vertices)
 	{
 		MDKBuffer buffer = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 		bool bResult = !data.empty()
-			&& CreateBuffer(data.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, hostVisible, data.data(), &buffer.buffer, &buffer.memory);
+			&& CreateDeviceLocalBuffer(data.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, data.data(), &buffer.buffer, &buffer.memory);
 		pModel->vertexBuffers.push_back(buffer);
 		if (!bResult)
 		{
@@ -332,8 +331,35 @@ bool CMDKScene::CreateModelBuffers(const std::vector<std::vector<float>>& vertic
 	{
 		return false;
 	}
-	return CreateBuffer(indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, hostVisible, indices.data(),
+	return CreateDeviceLocalBuffer(indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices.data(),
 		&pModel->indexBuffer.buffer, &pModel->indexBuffer.memory);
+}
+
+// GPU 専用のメモリ (DEVICE_LOCAL) にバッファを作り、pData をステージングバッファ経由でコピーする。
+// DEVICE_LOCAL のメモリは CPU から直接書けない (書ける環境もあるが当てにしない) ため
+bool CMDKScene::CreateDeviceLocalBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* pData, VkBuffer* pBuffer, VkDeviceMemory* pMemory)
+{
+	VkBuffer stagingBuffer = VK_NULL_HANDLE;
+	VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+	bool bResult = CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, pData, &stagingBuffer, &stagingMemory);
+
+	if (bResult)
+	{
+		bResult = CreateBuffer(size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL, pBuffer, pMemory);
+	}
+
+	if (bResult)
+	{
+		VkCommandBuffer commandBuffer = BeginOneTimeCommands();
+		VkBufferCopy region = { 0, 0, size };
+		vkCmdCopyBuffer(commandBuffer, stagingBuffer, *pBuffer, 1, &region);
+		EndOneTimeCommands(commandBuffer);	// コピーが終わるまで待つので、すぐにステージングバッファを破棄できる
+	}
+
+	vkDestroyBuffer(m_context.device, stagingBuffer, NULL);
+	vkFreeMemory(m_context.device, stagingMemory, NULL);
+	return bResult;
 }
 
 void CMDKScene::DestroyModel(MDKModel* pModel)

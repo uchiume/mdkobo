@@ -143,6 +143,7 @@ private:
 	bool CreateDescriptorPool();
 	bool AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescriptorSet);
 	bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, const void* pData, VkBuffer* pBuffer, VkDeviceMemory* pMemory);
+	bool CreateDeviceLocalBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* pData, VkBuffer* pBuffer, VkDeviceMemory* pMemory);
 	uint32_t FindMemoryType(uint32_t nTypeBits, VkMemoryPropertyFlags properties);
 	VkCommandBuffer BeginOneTimeCommands();
 	void EndOneTimeCommands(VkCommandBuffer commandBuffer);

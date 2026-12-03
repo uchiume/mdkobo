@@ -124,6 +124,7 @@ struct MDKCullStats
 	uint32_t nObjects;					// 物体の数
 	uint32_t nDrawnEarly;				// early パスで描いた数
 	uint32_t nDrawnLate;				// late パスで描いた数
+	uint32_t nFrustumCulled;			// 視錐台の外にあって描かなかった数
 	uint32_t nOccluded;					// 隠れていて描かなかった数
 	uint32_t nTriangles;				// 描いた三角形の数
 };
@@ -157,6 +158,10 @@ public:
 	bool IsOcclusionCullingSupported() const;
 	bool IsOcclusionCullingEnabled() const;
 	void SetOcclusionCulling(bool bEnable);
+
+	// 視錐台カリングの ON / OFF (境界球が視錐台の外にある物体を描かない)
+	bool IsFrustumCullingEnabled() const;
+	void SetFrustumCulling(bool bEnable);
 
 	// 表示の切り替え。位置と大きさはモデルのデータのまま (重なってもよい)
 	bool IsModelLoaded(MDKModelType type) const;
@@ -193,6 +198,7 @@ private:
 	std::vector<MDKBatch> m_batches;
 	uint32_t m_nObjectCount;
 	bool m_bOcclusion;
+	bool m_bFrustum;
 
 	// カリング (compute)
 	VkDescriptorSetLayout m_cullSetLayout;

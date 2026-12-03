@@ -21,11 +21,12 @@ It shows a textured cube (OBJ format) that is embedded in the executable as a re
   - Per-object data (model matrix, base color, bounding sphere, draw range) is stored in a storage buffer and read by the vertex shader through `gl_InstanceIndex`
   - A compute shader writes the indirect draw commands, and the objects are drawn with one `vkCmdDrawIndexedIndirect` per texture (`multiDrawIndirect`)
   - Both models use the same shaders and pipeline
+- Frustum culling on the GPU (see [Frustum culling](#frustum-culling))
 - Two-pass occlusion culling on the GPU (see [Occlusion culling](#occlusion-culling))
 - Models are drawn at the positions and sizes stored in the model data (they may overlap)
 - GLSL shaders are compiled to SPIR-V at build time
 - Mouse controls to orbit the camera around a target point, move (pan) the target point, and zoom in and out
-- Frame rate and culling statistics in the title bar, and keys to turn vertical sync and occlusion culling on or off
+- Frame rate and culling statistics in the title bar, and keys to turn vertical sync, frustum culling, and occlusion culling on or off
 - Handles window resizing and minimizing (the swapchain is recreated, and the aspect ratio follows the window)
 
 ## Requirements
@@ -142,24 +143,34 @@ Close the window to exit.
 | Drag with the middle button | Move the target point across the screen (pan). The point under the cursor follows the cursor |
 | Mouse wheel | Move the camera closer to or farther from the target point (the field of view stays at 45°) |
 | `V` key | Turn vertical sync on or off (on at startup) |
+| `F` key | Turn frustum culling on or off (on at startup) |
 | `O` key | Turn occlusion culling on or off (on at startup when supported) |
 
 ### Title bar
 
-The title bar shows the frame rate and the frame time, averaged every 0.5 seconds, the vertical sync state and the present mode in use, and the occlusion culling statistics of the previous frame. For example:
+The title bar shows the frame rate and the frame time, averaged every 0.5 seconds, the vertical sync state and the present mode in use, and the culling states and statistics of the previous frame. For example:
 
 ```
-MDKOBO - 60.0 fps (16.68 ms) - VSync ON (FIFO) - Occlusion ON: 393/747 drawn, 353 occluded, 0.42M tris
+MDKOBO - 60.0 fps (16.67 ms) - VSync ON (FIFO) - Frustum ON, Occlusion ON: 449/747 drawn, 6 outside, 292 occluded, 0.44M tris
 ```
 
 | Item | Meaning |
 | --- | --- |
-| `393/747 drawn` | Objects drawn / all objects (an object is one primitive of one node; the built-in cube is one object) |
-| `353 occluded` | Objects that were hidden behind other objects and were not drawn |
-| `0.42M tris` | Triangles drawn |
+| `449/747 drawn` | Objects drawn / all objects (an object is one primitive of one node; the built-in cube is one object) |
+| `6 outside` | Objects that were outside the view frustum and were not drawn |
+| `292 occluded` | Objects that were hidden behind other objects and were not drawn |
+| `0.44M tris` | Triangles drawn |
 
 - With vertical sync on, the swapchain uses `FIFO`, so the frame rate is limited to the display's refresh rate.
 - With vertical sync off, the swapchain uses `MAILBOX` if available, otherwise `IMMEDIATE` (which may show tearing), so the frame rate shows how fast the scene can be drawn. The CPU and GPU then run at full load, so turn vertical sync back on when you finish measuring.
+
+### Frustum culling
+
+Objects outside the view frustum are not drawn. As in the `computecullandlod` example of [Sascha Willems' Vulkan examples](https://github.com/SaschaWillems/Vulkan), the culling compute shader tests the bounding sphere of each object against the six planes of the frustum (left, right, bottom, top, near, and far) and writes `instanceCount = 0` for the objects that are completely outside one of them. The planes are built in view space from the projection matrix, so no extra buffer is needed.
+
+The test runs in both the early and the late pass, before the occlusion test, and works whether occlusion culling is on or off. It is conservative (an object is culled only when its whole bounding sphere is outside), so the image is the same as with culling off.
+
+With `jet.glb` (747 objects), the camera starts inside the model, and 437 objects are culled as outside; the triangles drawn go down from 0.39 to 0.19 million (with occlusion culling on).
 
 ### Occlusion culling
 
@@ -199,7 +210,7 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkobo\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid, and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information, model, texture, shaders) |
 | `mdkobo\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time) |
-| `mdkobo\res\cull.comp` | Compute shader for the early and late culling passes. It writes the indirect draw commands |
+| `mdkobo\res\cull.comp` | Compute shader for the early and late culling passes (frustum and occlusion culling). It writes the indirect draw commands |
 | `mdkobo\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
 | `mdkobo\res\cube.txt` | Cube model (OBJ format, with a `.txt` extension) |
 | `mdkobo\res\Cube.tga` | Cube texture |
@@ -214,7 +225,7 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 - Texture mipmaps are not generated.
 - The built-in OBJ loader uses 16-bit indices, so OBJ models with more than 65,536 unique vertices are not displayed correctly.
 - The initial camera position and the light are fixed in the code.
-- Frustum culling and level of detail (LOD, including `MSFT_lod`) are not implemented yet. Objects outside the screen are still drawn.
+- Level of detail (LOD, including `MSFT_lod`) is not implemented yet.
 - Every object has its own indirect draw command, and culled objects are issued with `instanceCount = 0`. The commands are not compacted (for example with `vkCmdDrawIndexedIndirectCount`).
 
 ## License

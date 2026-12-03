@@ -62,6 +62,7 @@ struct CullParams
 	uint32_t pass;
 	uint32_t modelMask;
 	uint32_t occlusionEnabled;
+	uint32_t frustumEnabled;
 };
 
 // cull.comp の Stats と同じ並び
@@ -71,6 +72,7 @@ struct GPUCullStats
 	uint32_t nDrawnLate;
 	uint32_t nOccluded;
 	uint32_t nTriangles;
+	uint32_t nFrustumCulled;
 };
 
 static const glm::vec4 LIGHT_POSITION(4, 4, -4, 1);
@@ -97,6 +99,7 @@ CMDKScene::CMDKScene()
 	, m_pStats(NULL)
 	, m_nObjectCount(0)
 	, m_bOcclusion(true)
+	, m_bFrustum(true)
 	, m_cullSetLayout(VK_NULL_HANDLE)
 	, m_cullPipelineLayout(VK_NULL_HANDLE)
 	, m_cullPipeline(VK_NULL_HANDLE)
@@ -280,6 +283,16 @@ void CMDKScene::SetOcclusionCulling(bool bEnable)
 	m_bOcclusion = bEnable && IsOcclusionCullingSupported();
 }
 
+bool CMDKScene::IsFrustumCullingEnabled() const
+{
+	return m_bFrustum;
+}
+
+void CMDKScene::SetFrustumCulling(bool bEnable)
+{
+	m_bFrustum = bEnable;
+}
+
 void CMDKScene::GetCullStats(MDKCullStats* pStats) const
 {
 	memset(pStats, 0, sizeof(*pStats));
@@ -290,6 +303,7 @@ void CMDKScene::GetCullStats(MDKCullStats* pStats) const
 		pStats->nDrawnEarly = pGPU->nDrawnEarly;
 		pStats->nDrawnLate = pGPU->nDrawnLate;
 		pStats->nOccluded = pGPU->nOccluded;
+		pStats->nFrustumCulled = pGPU->nFrustumCulled;
 		pStats->nTriangles = pGPU->nTriangles;
 	}
 }
@@ -1854,6 +1868,7 @@ void CMDKScene::Cull(VkCommandBuffer commandBuffer, MDKRenderPass pass)
 		}
 	}
 	params.occlusionEnabled = m_bOcclusion ? 1 : 0;
+	params.frustumEnabled = m_bFrustum ? 1 : 0;
 
 	vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_cullPipeline);
 	vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_cullPipelineLayout, 0, 1, &m_cullSets[pass], 0, NULL);

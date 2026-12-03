@@ -34,6 +34,7 @@ private:
 	VkPresentModeKHR ChoosePresentMode();
 	void ToggleVSync();
 	void ToggleOcclusionCulling();
+	void ToggleFrustumCulling();
 
 	// マウスによるビュー操作 (Tutorial10 の controls.cpp から移植)
 	void InitializeVP();
@@ -107,6 +108,7 @@ private:
 	uint32_t m_nStatObjects;
 	uint32_t m_nStatDrawn;
 	uint32_t m_nStatOccluded;
+	uint32_t m_nStatFrustumCulled;
 	uint32_t m_nStatTriangles;
 
 	int m_nWidth;

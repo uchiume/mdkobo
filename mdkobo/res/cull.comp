@@ -1,11 +1,15 @@
 #version 450
 
-// GPU culling for the two-pass occlusion culling.
+// GPU culling: frustum culling and the two-pass occlusion culling.
 //
 // pass 0 (early) : draw the objects that were visible in the previous frame.
 // pass 1 (late)  : test every object against the depth pyramid built from the
 //                  early pass, draw the visible objects that were not drawn in
 //                  the early pass, and remember the visibility for the next frame.
+//
+// In both passes, objects whose bounding sphere is outside the view frustum are
+// not drawn (frustum culling, as in the computecullandlod sample of Sascha Willems'
+// Vulkan examples).
 //
 // Each object has its own VkDrawIndexedIndirectCommand slot (draws[i]), and
 // instanceCount is 1 to draw it or 0 to skip it. firstInstance is the object
@@ -48,6 +52,7 @@ layout(std430, binding = 3) buffer Stats {
 	uint statDrawnLate;
 	uint statOccluded;
 	uint statTriangles;
+	uint statFrustumCulled;
 };
 
 // Depth pyramid (each texel holds the farthest depth of its area; sampled with a MAX reduction sampler)
@@ -65,7 +70,40 @@ layout(push_constant) uniform CullParams {
 	uint pass;			// 0 : early, 1 : late
 	uint modelMask;		// bit n : model type n is shown
 	uint occlusionEnabled;
+	uint frustumEnabled;
 };
+
+// Sphere against the 6 planes of the view frustum (same test as frustumCheck in
+// computecullandlod). The planes are built in view space (+z forward) from the
+// projection, so only the view matrix is needed to move the sphere there.
+// A plane is (n, d) with n pointing inside; a point p is inside when dot(n, p) + d >= 0.
+bool isInFrustum(vec4 sphere)
+{
+	vec3 c = (View * vec4(sphere.xyz, 1.0)).xyz;
+	vec4 C = vec4(c.x, c.y, -c.z, 1.0);	// right-handed view space looks down -z
+	float r = sphere.w;
+
+	// Side planes: |x| <= z / P00, |y| <= z / P11 (normalized so that the distance is in world units)
+	float sx = inversesqrt(P00 * P00 + 1.0);
+	float sy = inversesqrt(P11 * P11 + 1.0);
+	vec4 planes[6] = vec4[6](
+		vec4( P00, 0.0, 1.0, 0.0) * sx,	// left
+		vec4(-P00, 0.0, 1.0, 0.0) * sx,	// right
+		vec4(0.0,  P11, 1.0, 0.0) * sy,	// bottom
+		vec4(0.0, -P11, 1.0, 0.0) * sy,	// top
+		vec4(0.0, 0.0,  1.0, -znear),	// near
+		vec4(0.0, 0.0, -1.0,  zfar)		// far
+	);
+
+	for (int i = 0; i < 6; i++)
+	{
+		if (dot(C, planes[i]) + r < 0.0)
+		{
+			return false;
+		}
+	}
+	return true;
+}
 
 // 2D Polyhedral Bounds of a Clipped, Perspective-Projected 3D Sphere (Mara & McGuire 2013),
 // as used in niagara. C is in view space with +z pointing forward.
@@ -104,7 +142,7 @@ bool isOccluded(vec4 sphere)
 	projectSphere(C, r, aabb);
 
 	// Only the part on the screen matters. Off-screen objects are not culled here
-	// (that is the job of frustum culling, which is not implemented yet).
+	// (that is the job of frustum culling).
 	aabb = clamp(aabb, vec4(0.0), vec4(1.0));
 	if (aabb.x >= aabb.z || aabb.y >= aabb.w)
 	{
@@ -135,7 +173,10 @@ void main()
 
 	ObjectData object = objects[i];
 	bool modelShown = (modelMask & (1u << object.Draw.w)) != 0u;
-	bool drawnEarly = occlusionEnabled != 0u && modelShown && visibility[i] != 0u;
+	bool inFrustum = frustumEnabled == 0u || isInFrustum(object.Sphere);
+	// The early pass also skips the objects that left the frustum since the previous frame.
+	// The test gives the same result in both passes, so the late pass knows what was drawn early.
+	bool drawnEarly = occlusionEnabled != 0u && modelShown && inFrustum && visibility[i] != 0u;
 
 	bool draw;
 	if (pass == 0u)
@@ -145,6 +186,11 @@ void main()
 	else
 	{
 		bool visible = modelShown;
+		if (visible && !inFrustum)
+		{
+			visible = false;
+			atomicAdd(statFrustumCulled, 1u);
+		}
 		if (visible && occlusionEnabled != 0u && isOccluded(object.Sphere))
 		{
 			visible = false;

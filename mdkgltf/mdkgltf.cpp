@@ -97,8 +97,8 @@ struct CMDKglTF::MDKglTFData
     struct Primitive
     {
         int nVertexData;
+        int nIndexData;                         // indexData のインデックス (三角形でなければ -1)
         int nMaterial;
-        std::vector<unsigned int> indices;
     };
 
     struct Mesh
@@ -110,6 +110,7 @@ struct CMDKglTF::MDKglTFData
 
     std::vector<Material> materials;
     std::vector<VertexData> vertexData;
+    std::vector<std::vector<unsigned int>> indexData;   // 三角形リストのインデックス。同じ accessor は 1 回だけ読む
     std::vector<Mesh> meshes;
 
     struct Node
@@ -358,6 +359,8 @@ bool CMDKglTF::LoadModel(const fs::path& path)
 
         // POSITION, NORMAL, TEXCOORD_0 の accessor ID の組み合わせ -> vertexData のインデックス
         std::map<std::tuple<std::string, std::string, std::string>, int> vertexDataMap;
+        // indices の accessor ID (なければ POSITION の accessor ID), モード -> indexData のインデックス
+        std::map<std::tuple<std::string, std::string, int>, int> indexDataMap;
 
         pData->meshes.resize(document.meshes.Size());
         for (size_t i = 0; i < document.meshes.Size(); i++)
@@ -402,11 +405,25 @@ bool CMDKglTF::LoadModel(const fs::path& path)
                     vertexDataMap[key] = data.nVertexData;
                 }
 
+                data.nIndexData = -1;
                 if (primitive.mode == MESH_TRIANGLES || primitive.mode == MESH_TRIANGLE_STRIP || primitive.mode == MESH_TRIANGLE_FAN)
                 {
-                    // インデックスがない場合は 0, 1, 2, ... を作ってくれる
-                    std::vector<uint32_t> indices = MeshPrimitiveUtils::GetTriangulatedIndices32(document, *resourceReader, primitive);
-                    data.indices.assign(indices.begin(), indices.end());
+                    // 同じ indices の accessor (インデックスがなければ同じ POSITION の accessor) とモードなら同じ三角形リストになる
+                    auto indexKey = std::make_tuple(primitive.indicesAccessorId, primitive.indicesAccessorId.empty() ? positionId : std::string(),
+                        (int)primitive.mode);
+                    auto itIndex = indexDataMap.find(indexKey);
+                    if (itIndex != indexDataMap.end())
+                    {
+                        data.nIndexData = itIndex->second;
+                    }
+                    else
+                    {
+                        // インデックスがない場合は 0, 1, 2, ... を作ってくれる
+                        std::vector<uint32_t> indices = MeshPrimitiveUtils::GetTriangulatedIndices32(document, *resourceReader, primitive);
+                        data.nIndexData = (int)pData->indexData.size();
+                        pData->indexData.emplace_back(indices.begin(), indices.end());
+                        indexDataMap[indexKey] = data.nIndexData;
+                    }
                 }
                 data.nMaterial = GetIndexFromId(document.materials, primitive.materialId);
             }
@@ -433,8 +450,16 @@ bool CMDKglTF::LoadModel(const fs::path& path)
                 view.pPositions = vertex.pPositions;
                 view.pNormals = vertex.pNormals;
                 view.pTexCoords = vertex.pTexCoords;
-                view.nIndexCount = (unsigned int)data.indices.size();
-                view.pIndices = data.indices.empty() ? NULL : data.indices.data();
+                view.nIndexCount = 0;
+                view.pIndices = NULL;
+                view.nIndexData = -1;
+                if (data.nIndexData >= 0 && !pData->indexData[data.nIndexData].empty())
+                {
+                    const std::vector<unsigned int>& indices = pData->indexData[data.nIndexData];
+                    view.nIndexCount = (unsigned int)indices.size();
+                    view.pIndices = indices.data();
+                    view.nIndexData = data.nIndexData;
+                }
                 view.nMaterial = data.nMaterial;
             }
         }

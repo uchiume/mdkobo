@@ -11,9 +11,11 @@
 // not drawn (frustum culling, as in the computecullandlod sample of Sascha Willems'
 // Vulkan examples).
 //
-// Each object has its own VkDrawIndexedIndirectCommand slot (draws[i]), and
-// instanceCount is 1 to draw it or 0 to skip it. firstInstance is the object
-// index, which the vertex shader reads as gl_InstanceIndex.
+// Objects with the same geometry (and texture) share one VkDrawIndexedIndirectCommand
+// and are drawn as instances of it. The CPU fills the commands with instanceCount = 0
+// before each pass. For each object to draw, this shader adds 1 to instanceCount of its
+// command and writes the object index to the command's instance list, which starts at
+// firstInstance in instanceIds. The vertex shader reads instanceIds[gl_InstanceIndex].
 
 layout(local_size_x = 64) in;
 
@@ -21,7 +23,7 @@ struct ObjectData {
 	mat4 M;
 	vec4 BaseColor;
 	vec4 Sphere;		// bounding sphere in world space (xyz = center, w = radius)
-	uvec4 Draw;		// indexCount, firstIndex, vertexOffset, model type
+	uvec4 Draw;		// draw command index, first instance slot, model type, indexCount
 };
 
 // Same layout as VkDrawIndexedIndirectCommand
@@ -37,7 +39,7 @@ layout(std430, binding = 0) readonly buffer Objects {
 	ObjectData objects[];
 };
 
-layout(std430, binding = 1) writeonly buffer Draws {
+layout(std430, binding = 1) buffer Draws {
 	DrawCommand draws[];
 };
 
@@ -53,10 +55,17 @@ layout(std430, binding = 3) buffer Stats {
 	uint statOccluded;
 	uint statTriangles;
 	uint statFrustumCulled;
+	uint statDrawCalls;		// draw commands that drew at least one instance
 };
 
 // Depth pyramid (each texel holds the farthest depth of its area; sampled with a MAX reduction sampler)
 layout(binding = 4) uniform sampler2D depthPyramid;
+
+// Object index for each instance. The early pass uses [0, objectCount),
+// the late pass [objectCount, 2 * objectCount).
+layout(std430, binding = 5) writeonly buffer Instances {
+	uint instanceIds[];
+};
 
 layout(push_constant) uniform CullParams {
 	mat4 View;
@@ -172,7 +181,7 @@ void main()
 	}
 
 	ObjectData object = objects[i];
-	bool modelShown = (modelMask & (1u << object.Draw.w)) != 0u;
+	bool modelShown = (modelMask & (1u << object.Draw.z)) != 0u;
 	bool inFrustum = frustumEnabled == 0u || isInFrustum(object.Sphere);
 	// The early pass also skips the objects that left the frustum since the previous frame.
 	// The test gives the same result in both passes, so the late pass knows what was drawn early.
@@ -200,14 +209,15 @@ void main()
 		visibility[i] = visible ? 1u : 0u;
 	}
 
-	draws[i].indexCount = object.Draw.x;
-	draws[i].instanceCount = draw ? 1u : 0u;
-	draws[i].firstIndex = object.Draw.y;
-	draws[i].vertexOffset = int(object.Draw.z);
-	draws[i].firstInstance = i;
-
 	if (draw)
 	{
+		uint slot = atomicAdd(draws[object.Draw.x].instanceCount, 1u);
+		instanceIds[pass * objectCount + object.Draw.y + slot] = i;
+		if (slot == 0u)
+		{
+			atomicAdd(statDrawCalls, 1u);
+		}
+
 		if (pass == 0u)
 		{
 			atomicAdd(statDrawnEarly, 1u);
@@ -216,6 +226,6 @@ void main()
 		{
 			atomicAdd(statDrawnLate, 1u);
 		}
-		atomicAdd(statTriangles, object.Draw.x / 3u);
+		atomicAdd(statTriangles, object.Draw.w / 3u);
 	}
 }

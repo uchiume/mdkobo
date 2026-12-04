@@ -80,6 +80,8 @@ struct MDKglTFPrimitive
 	const float* pTexCoords;
 	unsigned int nIndexCount;
 	const unsigned int* pIndices;		// 三角形リスト (strip や fan も三角形リストにしてある)。三角形でなければ NULL
+	int nIndexData;						// インデックスデータの番号 (三角形でなければ -1)。同じ indices の accessor を使う primitive は
+										// 同じ番号で、pIndices も同じデータを指す (別々のメッシュでも同じ形状だと分かる)
 	int nMaterial;						// materials のインデックス (なければ -1)
 };
 

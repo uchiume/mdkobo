@@ -87,10 +87,10 @@ struct MDKTexture
 	VkImage image;
 	VkDeviceMemory memory;
 	VkImageView view;
-	VkDescriptorSet descriptorSet;		// SceneUniforms、このテクスチャ、物体データ
+	VkDescriptorSet descriptorSet;		// SceneUniforms、このテクスチャ、物体データ、インスタンスの物体番号
 };
 
-// 描画の単位 1 つ (= GPU の物体 1 つ = 間接描画コマンド 1 つ)
+// 描画の単位 1 つ (= GPU の物体 1 つ)。形状とテクスチャが同じ物体は、1 つの間接描画コマンドのインスタンスとして描く
 struct MDKDrawItem
 {
 	int32_t nVertexOffset;				// 共通の頂点バッファの中での開始位置 (頂点の数)
@@ -110,12 +110,12 @@ struct MDKModel
 	std::vector<MDKDrawItem> items;
 };
 
-// テクスチャごとにまとめた描画単位の範囲 (テクスチャごとに vkCmdDrawIndexedIndirect を呼ぶ)
+// テクスチャごとにまとめた間接描画コマンドの範囲 (テクスチャごとに vkCmdDrawIndexedIndirect を呼ぶ)
 struct MDKBatch
 {
 	uint32_t nTexture;
-	uint32_t nFirstObject;
-	uint32_t nObjectCount;
+	uint32_t nFirstDraw;
+	uint32_t nDrawCount;
 };
 
 // カリングの結果 (前のフレームの値)
@@ -127,6 +127,8 @@ struct MDKCullStats
 	uint32_t nFrustumCulled;			// 視錐台の外にあって描かなかった数
 	uint32_t nOccluded;					// 隠れていて描かなかった数
 	uint32_t nTriangles;				// 描いた三角形の数
+	uint32_t nDrawCommands;				// 1 パスの間接描画コマンドの数 (= 形状とテクスチャの組み合わせの数)
+	uint32_t nDrawCalls;				// インスタンスが 1 つ以上あった間接描画コマンドの数 (early と late の合計)
 };
 
 class CMDKScene
@@ -191,12 +193,15 @@ private:
 	MDKBuffer m_vertexBuffer;
 	MDKBuffer m_indexBuffer;
 	MDKBuffer m_objectBuffer;					// 物体ごとのデータ (GPUObject)
-	MDKBuffer m_indirectBuffers[MDK_PASS_COUNT];	// パスごとの間接描画コマンド (物体ごとに 1 つ)
+	MDKBuffer m_indirectBuffers[MDK_PASS_COUNT];	// パスごとの間接描画コマンド (形状とテクスチャの組み合わせごとに 1 つ)
+	MDKBuffer m_drawTemplateBuffer;				// instanceCount = 0 の間接描画コマンド (early, late の順)。毎フレームコピーする
+	MDKBuffer m_instanceBuffer;					// インスタンスの物体番号 (early で物体数, late で物体数)
 	MDKBuffer m_visibilityBuffer;				// 前のフレームで見えていたか (物体ごとに uint)
 	MDKBuffer m_statsBuffer;					// カリングの統計 (CPU から読む)
 	void* m_pStats;
 	std::vector<MDKBatch> m_batches;
 	uint32_t m_nObjectCount;
+	uint32_t m_nDrawCount;						// 1 パスの間接描画コマンドの数
 	bool m_bOcclusion;
 	bool m_bFrustum;
 

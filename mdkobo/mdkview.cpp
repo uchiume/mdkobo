@@ -55,6 +55,8 @@ CMDKView::CMDKView()
 	, m_nStatOccluded(0)
 	, m_nStatFrustumCulled(0)
 	, m_nStatTriangles(0)
+	, m_nStatDrawCalls(0)
+	, m_nStatDrawCommands(0)
 	, m_nWidth(0)
 	, m_nHeight(0)
 {
@@ -272,7 +274,7 @@ bool CMDKView::InitVulkan()
 	queueInfo.queueFamilyIndex = m_nQueueFamily;
 	queueInfo.queueCount = 1;
 	queueInfo.pQueuePriorities = &fPriority;
-	// GPU 主導の描画 : 物体の番号を firstInstance で渡すので drawIndirectFirstInstance は必須。
+	// GPU 主導の描画 : インスタンスの物体番号の開始位置を firstInstance で渡すので drawIndirectFirstInstance は必須。
 	// multiDrawIndirect があれば 1 回の vkCmdDrawIndexedIndirect でまとめて描く
 	VkPhysicalDeviceFeatures supported = {};
 	vkGetPhysicalDeviceFeatures(m_physicalDevice, &supported);
@@ -758,6 +760,8 @@ void CMDKView::Draw()
 	m_nStatOccluded = stats.nOccluded;
 	m_nStatFrustumCulled = stats.nFrustumCulled;
 	m_nStatTriangles = stats.nTriangles;
+	m_nStatDrawCalls = stats.nDrawCalls;
+	m_nStatDrawCommands = stats.nDrawCommands;
 
 	// 前のフレームの描画は終わっているので、ユニフォームバッファを書き換えてよい
 	m_pScene->SetViewProjection(getViewMatrix(), getProjectionMatrix());
@@ -920,9 +924,10 @@ void CMDKView::UpdateFrameRate()
 		}
 		const TCHAR* pszFrustum = (m_pScene != NULL && m_pScene->IsFrustumCullingEnabled()) ? _T("ON") : _T("OFF");
 		TCHAR szTitle[256];
-		_stprintf_s(szTitle, _countof(szTitle), _T("MDKOBO - %.1f fps (%.2f ms) - VSync %s (%s) - Frustum %s, Occlusion %s: %u/%u drawn, %u outside, %u occluded, %.2fM tris"),
+		_stprintf_s(szTitle, _countof(szTitle), _T("MDKOBO - %.1f fps (%.2f ms) - VSync %s (%s) - Frustum %s, Occlusion %s: %u/%u drawn, %u outside, %u occluded, %u draws (%u cmds), %.2fM tris"),
 			m_nFrames / dElapsed, dElapsed * 1000.0 / m_nFrames, m_bVSync ? _T("ON") : _T("OFF"), pszMode,
-			pszFrustum, pszOcclusion, m_nStatDrawn, m_nStatObjects, m_nStatFrustumCulled, m_nStatOccluded, m_nStatTriangles / 1000000.0);
+			pszFrustum, pszOcclusion, m_nStatDrawn, m_nStatObjects, m_nStatFrustumCulled, m_nStatOccluded,
+			m_nStatDrawCalls, m_nStatDrawCommands, m_nStatTriangles / 1000000.0);
 		::SetWindowText(m_hWnd, szTitle);
 		m_nFrames = 0;
 		m_fpsStart = now;

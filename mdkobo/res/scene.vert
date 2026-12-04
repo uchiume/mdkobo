@@ -20,22 +20,29 @@ layout(binding = 0) uniform SceneUniforms {
 	vec3 LightPosition_worldspace;
 };
 
-// Per-object data (model matrix, material color, ...). The object index is
-// passed as firstInstance of each indirect draw, so gl_InstanceIndex selects it.
+// Per-object data (model matrix, material color, ...).
 struct ObjectData {
 	mat4 M;
 	vec4 BaseColor;
 	vec4 Sphere;		// bounding sphere in world space (used by culling)
-	uvec4 Draw;		// indexCount, firstIndex, vertexOffset, model type (used by culling)
+	uvec4 Draw;		// draw command index, first instance slot, model type, indexCount (used by culling)
 };
 layout(std430, binding = 2) readonly buffer Objects {
 	ObjectData objects[];
 };
 
+// Object index of each instance, written by the culling shader. Objects with the same
+// geometry are drawn as instances of one indirect draw, whose firstInstance points to
+// its list here, so gl_InstanceIndex selects the object.
+layout(std430, binding = 3) readonly buffer Instances {
+	uint instanceIds[];
+};
+
 void main(){
 
-	mat4 M = objects[gl_InstanceIndex].M;
-	BaseColor = objects[gl_InstanceIndex].BaseColor;
+	uint objectIndex = instanceIds[gl_InstanceIndex];
+	mat4 M = objects[objectIndex].M;
+	BaseColor = objects[objectIndex].BaseColor;
 
 	// Output position of the vertex, in clip space : P * V * M * position
 	gl_Position =  P * V * M * vec4(vertexPosition_modelspace,1);

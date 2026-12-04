@@ -14,12 +14,13 @@ It shows a textured cube (OBJ format) that is embedded in the executable as a re
 - glTF 2.0 models (`.gltf` and `.glb`), loaded by the `mdkgltf` DLL with the [Microsoft glTF SDK](https://github.com/microsoft/glTF-SDK)
   - Reads meshes (positions, normals, `TEXCOORD_0`, indices), materials, and the node hierarchy
   - Triangle strips and fans are converted to triangle lists
-  - Vertex data shared by several primitives is read once and uploaded to the GPU once
+  - Vertex data and indices shared by several primitives are read once and uploaded to the GPU once
   - Each node is drawn with its world matrix, and each primitive with its material's base color
 - GPU-driven rendering
   - The vertices and indices of all models are stored in one vertex buffer and one index buffer in device-local memory
-  - Per-object data (model matrix, base color, bounding sphere, draw range) is stored in a storage buffer and read by the vertex shader through `gl_InstanceIndex`
-  - A compute shader writes the indirect draw commands, and the objects are drawn with one `vkCmdDrawIndexedIndirect` per texture (`multiDrawIndirect`)
+  - Per-object data (model matrix, base color, bounding sphere, draw command) is stored in a storage buffer
+  - Objects with the same geometry are drawn as instances of one indirect draw command (see [Instanced drawing](#instanced-drawing))
+  - A compute shader counts the instances of each indirect draw command, and the commands are drawn with one `vkCmdDrawIndexedIndirect` per texture (`multiDrawIndirect`)
   - Both models use the same shaders and pipeline
 - Frustum culling on the GPU (see [Frustum culling](#frustum-culling))
 - Two-pass occlusion culling on the GPU (see [Occlusion culling](#occlusion-culling))
@@ -36,7 +37,7 @@ It shows a textured cube (OBJ format) that is embedded in the executable as a re
 
 | Feature | Required | Notes |
 | --- | --- | --- |
-| `drawIndirectFirstInstance` | Yes | The object index is passed as `firstInstance` of each indirect draw. The program stops with an error if it is not supported |
+| `drawIndirectFirstInstance` | Yes | The start of each indirect draw's instance list is passed as `firstInstance`. The program stops with an error if it is not supported |
 | `multiDrawIndirect` | No | Without it, the indirect draws are issued one at a time |
 | `VK_EXT_sampler_filter_minmax` (for `D32_SFLOAT` and `R32_SFLOAT`) | No | Needed to build the depth pyramid. Without it, occlusion culling is not available (`Occlusion N/A` in the title bar) |
 
@@ -151,26 +152,46 @@ Close the window to exit.
 The title bar shows the frame rate and the frame time, averaged every 0.5 seconds, the vertical sync state and the present mode in use, and the culling states and statistics of the previous frame. For example:
 
 ```
-MDKOBO - 60.0 fps (16.67 ms) - VSync ON (FIFO) - Frustum ON, Occlusion ON: 449/747 drawn, 6 outside, 292 occluded, 0.44M tris
+MDKOBO - 60.0 fps (16.65 ms) - VSync ON (FIFO) - Frustum ON, Occlusion ON: 868/1201 drawn, 6 outside, 327 occluded, 649 draws (743 cmds), 0.36M tris
 ```
 
 | Item | Meaning |
 | --- | --- |
-| `449/747 drawn` | Objects drawn / all objects (an object is one primitive of one node; the built-in cube is one object) |
+| `868/1201 drawn` | Objects drawn / all objects (an object is one primitive of one node; the built-in cube is one object) |
 | `6 outside` | Objects that were outside the view frustum and were not drawn |
-| `292 occluded` | Objects that were hidden behind other objects and were not drawn |
-| `0.44M tris` | Triangles drawn |
+| `327 occluded` | Objects that were hidden behind other objects and were not drawn |
+| `649 draws` | Indirect draw commands that drew at least one instance, in the early and late passes together |
+| `743 cmds` | Indirect draw commands in one pass (one for each combination of geometry and texture) |
+| `0.36M tris` | Triangles drawn |
 
 - With vertical sync on, the swapchain uses `FIFO`, so the frame rate is limited to the display's refresh rate.
 - With vertical sync off, the swapchain uses `MAILBOX` if available, otherwise `IMMEDIATE` (which may show tearing), so the frame rate shows how fast the scene can be drawn. The CPU and GPU then run at full load, so turn vertical sync back on when you finish measuring.
 
 ### Frustum culling
 
-Objects outside the view frustum are not drawn. As in the `computecullandlod` example of [Sascha Willems' Vulkan examples](https://github.com/SaschaWillems/Vulkan), the culling compute shader tests the bounding sphere of each object against the six planes of the frustum (left, right, bottom, top, near, and far) and writes `instanceCount = 0` for the objects that are completely outside one of them. The planes are built in view space from the projection matrix, so no extra buffer is needed.
+Objects outside the view frustum are not drawn. As in the `computecullandlod` example of [Sascha Willems' Vulkan examples](https://github.com/SaschaWillems/Vulkan), the culling compute shader tests the bounding sphere of each object against the six planes of the frustum (left, right, bottom, top, near, and far) and does not draw the objects that are completely outside one of them. The planes are built in view space from the projection matrix, so no extra buffer is needed.
 
 The test runs in both the early and the late pass, before the occlusion test, and works whether occlusion culling is on or off. It is conservative (an object is culled only when its whole bounding sphere is outside), so the image is the same as with culling off.
 
 With `jet.glb` (747 objects), the camera starts inside the model, and 437 objects are culled as outside; the triangles drawn go down from 0.39 to 0.19 million (with occlusion culling on).
+
+### Instanced drawing
+
+Objects that use the same geometry (the same vertex data and the same indices) and the same texture are drawn as instances of one indirect draw command. Each instance still has its own model matrix, base color, and bounding sphere, so instances are culled one by one and can have different materials. The geometry is detected in two forms of glTF files:
+
+- Several nodes use the same mesh (the usual form of instancing in glTF).
+- Primitives of different meshes use the same accessors (for example, the same box in several meshes with different materials).
+
+How it works:
+
+1. When the scene is built, the objects are grouped by geometry and texture. Each group gets one indirect draw command and a range in an instance list, and the commands are filled with `instanceCount = 0`.
+2. At the start of every frame, the commands are copied from that template, so `instanceCount` starts from 0 again.
+3. For every object to draw, the culling compute shader adds 1 to `instanceCount` of its command (an atomic add) and writes the object index to the command's instance list. The early and late passes have their own commands and their own half of the instance list.
+4. The command's `firstInstance` is the start of its instance list, so the vertex shader reads the object index from the list with `gl_InstanceIndex` and then reads the object data.
+
+Geometry that is stored twice in a file (different accessors that point to the same data, or copies of the same data) is not detected, and is drawn with separate commands.
+
+With `station2.gltf` (1,200 objects that use 742 different meshes), the 1,201 objects including the built-in cube are drawn with 743 indirect draw commands instead of 1,201. The frame time on a GeForce GT 1030 was about the same as with a file of the same scene without instancing (about 1.36 ms with vertical sync off), because the scene is small and the commands were already issued with one `vkCmdDrawIndexedIndirect` call.
 
 ### Occlusion culling
 
@@ -210,11 +231,11 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkobo\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid, and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information, model, texture, shaders) |
 | `mdkobo\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time) |
-| `mdkobo\res\cull.comp` | Compute shader for the early and late culling passes (frustum and occlusion culling). It writes the indirect draw commands |
+| `mdkobo\res\cull.comp` | Compute shader for the early and late culling passes (frustum and occlusion culling). It counts the instances of the indirect draw commands and writes the instance lists |
 | `mdkobo\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
 | `mdkobo\res\cube.txt` | Cube model (OBJ format, with a `.txt` extension) |
 | `mdkobo\res\Cube.tga` | Cube texture |
-| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF with the glTF SDK and returns materials, meshes, shared vertex data, and nodes as plain structures, so that `mdkobo` does not need to link the glTF SDK |
+| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF with the glTF SDK and returns materials, meshes, shared vertex data and indices, and nodes as plain structures, so that `mdkobo` does not need to link the glTF SDK |
 
 ## Known limitations
 
@@ -226,7 +247,7 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 - The built-in OBJ loader uses 16-bit indices, so OBJ models with more than 65,536 unique vertices are not displayed correctly.
 - The initial camera position and the light are fixed in the code.
 - Level of detail (LOD, including `MSFT_lod`) is not implemented yet.
-- Every object has its own indirect draw command, and culled objects are issued with `instanceCount = 0`. The commands are not compacted (for example with `vkCmdDrawIndexedIndirectCount`).
+- Every combination of geometry and texture has its own indirect draw command, and commands whose instances are all culled are issued with `instanceCount = 0`. The commands are not compacted (for example with `vkCmdDrawIndexedIndirectCount`).
 
 ## License
 

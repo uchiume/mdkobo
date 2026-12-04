@@ -110,6 +110,8 @@ private:
 	uint32_t m_nStatOccluded;
 	uint32_t m_nStatFrustumCulled;
 	uint32_t m_nStatTriangles;
+	uint32_t m_nStatDrawCalls;
+	uint32_t m_nStatDrawCommands;
 
 	int m_nWidth;
 	int m_nHeight;

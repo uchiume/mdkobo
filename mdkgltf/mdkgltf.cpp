@@ -117,6 +117,8 @@ struct CMDKglTF::MDKglTFData
     {
         std::string name;
         std::vector<int> children;
+        std::vector<int> lods;                  // MSFT_lod の ids (LOD 1, 2, ...)
+        std::vector<float> screenCoverages;     // extras の MSFT_screencoverage
         MDKglTFNode view;                       // 呼び出し側に返す形
     };
 
@@ -126,6 +128,52 @@ struct CMDKglTF::MDKglTFData
 
 namespace
 {
+    // JSON の文字列から "key" : [ 数値, ... ] の配列を読む。
+    // glTF SDK は知らない拡張と extras を JSON の文字列のまま持っているので、
+    // MSFT_lod の ids と extras の MSFT_screencoverage だけを簡単に読み取る
+    bool ReadNumberArray(const std::string& json, const char* pszKey, std::vector<double>& values)
+    {
+        values.clear();
+        std::string quoted = std::string("\"") + pszKey + "\"";
+        size_t pos = json.find(quoted);
+        if (pos == std::string::npos)
+        {
+            return false;
+        }
+        pos = json.find_first_not_of(" \t\r\n", pos + quoted.size());
+        if (pos == std::string::npos || json[pos] != ':')
+        {
+            return false;
+        }
+        pos = json.find_first_not_of(" \t\r\n", pos + 1);
+        if (pos == std::string::npos || json[pos] != '[')
+        {
+            return false;
+        }
+        pos++;
+        for (;;)
+        {
+            pos = json.find_first_not_of(" \t\r\n,", pos);
+            if (pos == std::string::npos)
+            {
+                return false;
+            }
+            if (json[pos] == ']')
+            {
+                return true;
+            }
+            const char* pStart = json.c_str() + pos;
+            char* pEnd = NULL;
+            double value = strtod(pStart, &pEnd);
+            if (pEnd == pStart)
+            {
+                return false;
+            }
+            values.push_back(value);
+            pos += (size_t)(pEnd - pStart);
+        }
+    }
+
     // glTF の ID (文字列) をインデックスにする。空なら -1
     template<typename T>
     int GetIndexFromId(const T& container, const std::string& id)
@@ -504,6 +552,28 @@ bool CMDKglTF::LoadModel(const fs::path& path)
                     dst.children.push_back(nChild);
                 }
             }
+
+            // MSFT_lod : ids は LOD 1, 2, ... のノード。範囲外と自分自身は使わない
+            std::vector<double> values;
+            auto itLod = src.extensions.find("MSFT_lod");
+            if (itLod != src.extensions.end() && ReadNumberArray(itLod->second, "ids", values))
+            {
+                for (double value : values)
+                {
+                    int nLod = (int)value;
+                    if (nLod >= 0 && nLod < (int)document.nodes.Size() && nLod != (int)i)
+                    {
+                        dst.lods.push_back(nLod);
+                    }
+                }
+            }
+            if (!src.extras.empty() && ReadNumberArray(src.extras, "MSFT_screencoverage", values))
+            {
+                for (double value : values)
+                {
+                    dst.screenCoverages.push_back((float)value);
+                }
+            }
         }
         for (size_t i = 0; i < pData->nodes.size(); i++)
         {
@@ -515,6 +585,10 @@ bool CMDKglTF::LoadModel(const fs::path& path)
             node.view.pszName = node.name.c_str();
             node.view.nChildCount = (unsigned int)node.children.size();
             node.view.pChildren = node.children.empty() ? NULL : node.children.data();
+            node.view.nLodCount = (unsigned int)node.lods.size();
+            node.view.pLods = node.lods.empty() ? NULL : node.lods.data();
+            node.view.nScreenCoverageCount = (unsigned int)node.screenCoverages.size();
+            node.view.pScreenCoverages = node.screenCoverages.empty() ? NULL : node.screenCoverages.data();
         }
 
         // ルートノード : デフォルトのシーン、なければ最初のシーン、シーンがなければ親のないノード
@@ -550,6 +624,27 @@ bool CMDKglTF::LoadModel(const fs::path& path)
         }
 
         // ワールド行列 : 親のないノードから順に 親のワールド行列 * ローカル行列
+        std::vector<bool> visited(pData->nodes.size(), false);
+        auto propagate = [pData, &visited](std::vector<int>& stack)
+        {
+            while (!stack.empty())
+            {
+                int nNode = stack.back();
+                stack.pop_back();
+                if (visited[nNode])
+                {
+                    continue;   // 不正なファイルで循環していても止まるように
+                }
+                visited[nNode] = true;
+                const MDKglTFData::Node& node = pData->nodes[nNode];
+                for (int nChild : node.children)
+                {
+                    MDKglTFNode& child = pData->nodes[nChild].view;
+                    MultiplyMatrix(node.view.worldMatrix, child.localMatrix, child.worldMatrix);
+                    stack.push_back(nChild);
+                }
+            }
+        };
         std::vector<int> stack;
         for (size_t i = 0; i < pData->nodes.size(); i++)
         {
@@ -559,24 +654,44 @@ bool CMDKglTF::LoadModel(const fs::path& path)
                 stack.push_back((int)i);
             }
         }
-        std::vector<bool> visited(pData->nodes.size(), false);
-        while (!stack.empty())
+        propagate(stack);
+
+        // MSFT_lod : 親のない LOD ノードは、元のノードの親の下に置いたときのワールド行列にし、子孫も計算し直す
+        for (size_t i = 0; i < pData->nodes.size(); i++)
         {
-            int nNode = stack.back();
-            stack.pop_back();
-            if (visited[nNode])
+            const MDKglTFData::Node& node = pData->nodes[i];
+            if (node.view.nParent < 0)
             {
-                continue;   // 不正なファイルで循環していても止まるように
+                continue;   // 元のノードがルートなら、LOD ノードもルートのまま (ワールド行列 = ローカル行列)
             }
-            visited[nNode] = true;
-            const MDKglTFData::Node& node = pData->nodes[nNode];
-            for (int nChild : node.children)
+            const MDKglTFNode& parent = pData->nodes[node.view.nParent].view;
+            for (int nLod : node.lods)
             {
-                MDKglTFNode& child = pData->nodes[nChild].view;
-                MultiplyMatrix(node.view.worldMatrix, child.localMatrix, child.worldMatrix);
-                stack.push_back(nChild);
+                MDKglTFNode& lod = pData->nodes[nLod].view;
+                if (lod.nParent >= 0)
+                {
+                    continue;
+                }
+                std::vector<int> subtree(1, nLod);
+                std::vector<int> work(1, nLod);
+                while (!work.empty())
+                {
+                    int n = work.back();
+                    work.pop_back();
+                    visited[n] = false;
+                    for (int nChild : pData->nodes[n].children)
+                    {
+                        if (visited[nChild])
+                        {
+                            work.push_back(nChild);
+                        }
+                    }
+                }
+                MultiplyMatrix(parent.worldMatrix, lod.localMatrix, lod.worldMatrix);
+                propagate(subtree);
             }
         }
+
         for (size_t i = 0; i < pData->nodes.size(); i++)
         {
             if (!visited[i])

@@ -47,6 +47,8 @@ struct GPUObject
 	glm::vec4 BaseColor;
 	glm::vec4 Sphere;			// ワールド座標での境界球
 	glm::uvec4 Draw;			// 間接描画コマンドの番号, そのコマンドのインスタンスの開始位置, モデルの種類, indexCount
+	glm::vec4 LodSphere;		// MSFT_lod : LOD グループ全体の境界球
+	glm::vec4 Lod;				// MSFT_lod : 画面占有率の下限, 上限 (負なら上限なし), LOD レベル, 0
 };
 
 // cull.comp の push constant と同じ並び
@@ -64,6 +66,7 @@ struct CullParams
 	uint32_t modelMask;
 	uint32_t occlusionEnabled;
 	uint32_t frustumEnabled;
+	uint32_t lodEnabled;
 };
 
 // cull.comp の Stats と同じ並び
@@ -75,6 +78,7 @@ struct GPUCullStats
 	uint32_t nTriangles;
 	uint32_t nFrustumCulled;
 	uint32_t nDrawCalls;
+	uint32_t nLodSkipped;
 };
 
 static const glm::vec4 LIGHT_POSITION(4, 4, -4, 1);
@@ -105,6 +109,7 @@ CMDKScene::CMDKScene()
 	, m_nDrawCount(0)
 	, m_bOcclusion(true)
 	, m_bFrustum(true)
+	, m_bLod(true)
 	, m_cullSetLayout(VK_NULL_HANDLE)
 	, m_cullPipelineLayout(VK_NULL_HANDLE)
 	, m_cullPipeline(VK_NULL_HANDLE)
@@ -298,6 +303,16 @@ void CMDKScene::SetFrustumCulling(bool bEnable)
 	m_bFrustum = bEnable;
 }
 
+bool CMDKScene::IsLodEnabled() const
+{
+	return m_bLod;
+}
+
+void CMDKScene::SetLodEnabled(bool bEnable)
+{
+	m_bLod = bEnable;
+}
+
 void CMDKScene::GetCullStats(MDKCullStats* pStats) const
 {
 	memset(pStats, 0, sizeof(*pStats));
@@ -311,6 +326,7 @@ void CMDKScene::GetCullStats(MDKCullStats* pStats) const
 		pStats->nOccluded = pGPU->nOccluded;
 		pStats->nFrustumCulled = pGPU->nFrustumCulled;
 		pStats->nDrawCalls = pGPU->nDrawCalls;
+		pStats->nLodSkipped = pGPU->nLodSkipped;
 		pStats->nTriangles = pGPU->nTriangles;
 	}
 }
@@ -535,6 +551,8 @@ bool CMDKScene::LoadResourceModel(int nObjResID, int nTgaResID, MDKModel* pModel
 	item.Model = glm::mat4(1.0f);
 	item.BaseColor = glm::vec4(1.0f);
 	item.Sphere = ComputeSphere(glm::vec3(vMin.x, vMin.y, vMin.z), glm::vec3(vMax.x, vMax.y, vMax.z), item.Model);
+	item.LodSphere = item.Sphere;
+	item.Lod = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);	// LOD グループに入っていない
 	pModel->items.push_back(item);
 
 	m_vertexData.insert(m_vertexData.end(), indexed_vertices.begin(), indexed_vertices.end());
@@ -621,27 +639,60 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 		}
 	}
 
-	// シーンのルートからノードをたどり、メッシュを持つノードの primitive を描画の単位にする
+	// シーンのルートからノードをたどり、メッシュを持つノードの primitive を描画の単位にする。
+	// MSFT_lod のノード (extras に MSFT_screencoverage があるもの) は LOD グループにする。
+	// LOD 0 はそのノードと子孫、LOD 1, 2, ... は ids のノードと子孫で、元のノードと入れ替えて描く。
+	// LOD のレベルの数は「LOD ノードの数 + 1」と「MSFT_screencoverage の値の数」の小さい方。
+	// LOD グループの中にある MSFT_lod は使わない (LOD 0 だけを描く)
+	struct StackEntry
+	{
+		int nNode;
+		int nLodGroup;			// LOD グループの番号 (入っていなければ -1)
+		int nLodLevel;
+	};
+	struct LodGroup
+	{
+		std::vector<float> coverages;	// LOD 0, 1, ... を使い始める画面占有率
+	};
+	std::vector<LodGroup> lodGroups;
+	std::vector<int> itemGroups;			// items と同じ並びで、LOD グループの番号 (-1 は入っていない)
+	std::vector<int> itemLevels;
 	std::vector<MDKDrawItem> items;
-	std::vector<int> stack;
+	std::vector<StackEntry> stack;
 	for (int i = pglTF->GetRootNodeCount() - 1; i >= 0; i--)
 	{
-		stack.push_back(pglTF->GetRootNode(i));
+		stack.push_back({ pglTF->GetRootNode(i), -1, 0 });
 	}
 	std::vector<bool> visited(pglTF->GetNodeCount(), false);
 	while (!stack.empty())
 	{
-		int nNode = stack.back();
+		StackEntry entry = stack.back();
 		stack.pop_back();
+		int nNode = entry.nNode;
 		MDKglTFNode node;
-		if (nNode < 0 || visited[nNode] || !pglTF->GetNode(nNode, &node))
+		if (nNode < 0 || nNode >= (int)visited.size() || visited[nNode] || !pglTF->GetNode(nNode, &node))
 		{
 			continue;
 		}
 		visited[nNode] = true;
+
+		if (entry.nLodGroup < 0 && node.nLodCount > 0 && node.nScreenCoverageCount > 0)
+		{
+			// 新しい LOD グループ。このノードが LOD 0 で、LOD 1, 2, ... のノードは後でたどる
+			LodGroup group;
+			unsigned int nLevels = (std::min)(node.nLodCount + 1, node.nScreenCoverageCount);
+			group.coverages.assign(node.pScreenCoverages, node.pScreenCoverages + nLevels);
+			entry.nLodGroup = (int)lodGroups.size();
+			entry.nLodLevel = 0;
+			lodGroups.push_back(group);
+			for (int nLevel = (int)nLevels - 1; nLevel >= 1; nLevel--)
+			{
+				stack.push_back({ node.pLods[nLevel - 1], entry.nLodGroup, nLevel });
+			}
+		}
 		for (int c = (int)node.nChildCount - 1; c >= 0; c--)
 		{
-			stack.push_back(node.pChildren[c]);
+			stack.push_back({ node.pChildren[c], entry.nLodGroup, entry.nLodLevel });
 		}
 
 		MDKglTFMesh mesh;
@@ -671,13 +722,63 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 				item.BaseColor = glm::make_vec4(material.baseColorFactor);
 			}
 			item.Sphere = ComputeSphere(info.vMin, info.vMax, item.Model);
+			item.LodSphere = item.Sphere;
+			item.Lod = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
 			items.push_back(item);
+			itemGroups.push_back(entry.nLodGroup);
+			itemLevels.push_back(entry.nLodLevel);
 		}
 	}
 
 	if (items.empty())
 	{
 		return false;
+	}
+
+	// LOD グループの境界球 (LOD 0 の物体をすべて囲む球。LOD 0 に物体がなければ全レベルの物体) を求め、
+	// 物体ごとに描く画面占有率の範囲を決める。どのレベルも同じ境界球で判定するので、グループ全体が一緒に切り替わる。
+	// LOD n は coverages[n] 以上 coverages[n - 1] 未満 (LOD 0 は上限なし) のときに描く
+	for (int nGroup = 0; nGroup < (int)lodGroups.size(); nGroup++)
+	{
+		bool bHasLevel0 = false;
+		for (size_t i = 0; i < items.size(); i++)
+		{
+			if (itemGroups[i] == nGroup && itemLevels[i] == 0)
+			{
+				bHasLevel0 = true;
+				break;
+			}
+		}
+		auto isBoundItem = [&](size_t i) { return itemGroups[i] == nGroup && (!bHasLevel0 || itemLevels[i] == 0); };
+		glm::vec3 vMin(FLT_MAX), vMax(-FLT_MAX);
+		for (size_t i = 0; i < items.size(); i++)
+		{
+			if (isBoundItem(i))
+			{
+				glm::vec3 c(items[i].Sphere);
+				vMin = glm::min(vMin, c - glm::vec3(items[i].Sphere.w));
+				vMax = glm::max(vMax, c + glm::vec3(items[i].Sphere.w));
+			}
+		}
+		glm::vec3 center = (vMin + vMax) * 0.5f;
+		float fRadius = 0.0f;
+		for (size_t i = 0; i < items.size(); i++)
+		{
+			if (isBoundItem(i))
+			{
+				fRadius = (std::max)(fRadius, glm::length(glm::vec3(items[i].Sphere) - center) + items[i].Sphere.w);
+			}
+		}
+		const std::vector<float>& coverages = lodGroups[nGroup].coverages;
+		for (size_t i = 0; i < items.size(); i++)
+		{
+			if (itemGroups[i] == nGroup)
+			{
+				int nLevel = itemLevels[i];
+				items[i].LodSphere = glm::vec4(center, fRadius);
+				items[i].Lod = glm::vec4(coverages[nLevel], (nLevel == 0) ? -1.0f : coverages[nLevel - 1], (float)nLevel, 0.0f);
+			}
+		}
 	}
 
 	// 成功したときだけ共通のバッファに追加する
@@ -726,6 +827,8 @@ bool CMDKScene::BuildGPUScene()
 			object.BaseColor = item.BaseColor;
 			object.Sphere = item.Sphere;
 			object.Draw = glm::uvec4(0, 0, (uint32_t)nType, item.nIndexCount);	// x, y は下で決める
+			object.LodSphere = item.LodSphere;
+			object.Lod = item.Lod;
 			groups[it->second].objects.push_back(object);
 		}
 	}
@@ -1955,6 +2058,7 @@ void CMDKScene::Cull(VkCommandBuffer commandBuffer, MDKRenderPass pass)
 	}
 	params.occlusionEnabled = m_bOcclusion ? 1 : 0;
 	params.frustumEnabled = m_bFrustum ? 1 : 0;
+	params.lodEnabled = m_bLod ? 1 : 0;
 
 	vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_cullPipeline);
 	vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_cullPipelineLayout, 0, 1, &m_cullSets[pass], 0, NULL);

@@ -100,6 +100,10 @@ struct MDKDrawItem
 	glm::mat4 Model;					// モデルの中での変換 (glTF ではノードのワールド行列)
 	glm::vec4 BaseColor;				// テクスチャの色に掛ける色
 	glm::vec4 Sphere;					// ワールド座標での境界球 (xyz = 中心, w = 半径)。カリングに使う
+	// MSFT_lod : LOD グループ全体の境界球 (画面占有率を求める) と、この物体の LOD を描く画面占有率の範囲。
+	// Lod = (下限, 上限 (負なら上限なし), LOD レベル, 0)。LOD グループに入っていない物体は (0, -1, 0, 0)
+	glm::vec4 LodSphere;
+	glm::vec4 Lod;
 };
 
 // 読み込んだモデル 1 つ分
@@ -125,6 +129,7 @@ struct MDKCullStats
 	uint32_t nDrawnEarly;				// early パスで描いた数
 	uint32_t nDrawnLate;				// late パスで描いた数
 	uint32_t nFrustumCulled;			// 視錐台の外にあって描かなかった数
+	uint32_t nLodSkipped;				// 別の LOD を描くので描かなかった数 (画面占有率が最後の値より小さくて描かなかった数も含む)
 	uint32_t nOccluded;					// 隠れていて描かなかった数
 	uint32_t nTriangles;				// 描いた三角形の数
 	uint32_t nDrawCommands;				// 1 パスの間接描画コマンドの数 (= 形状とテクスチャの組み合わせの数)
@@ -165,6 +170,10 @@ public:
 	bool IsFrustumCullingEnabled() const;
 	void SetFrustumCulling(bool bEnable);
 
+	// MSFT_lod の LOD の切り替えの ON / OFF (OFF のときは LOD 0 だけを描く)
+	bool IsLodEnabled() const;
+	void SetLodEnabled(bool bEnable);
+
 	// 表示の切り替え。位置と大きさはモデルのデータのまま (重なってもよい)
 	bool IsModelLoaded(MDKModelType type) const;
 	bool IsModelVisible(MDKModelType type) const;
@@ -204,6 +213,7 @@ private:
 	uint32_t m_nDrawCount;						// 1 パスの間接描画コマンドの数
 	bool m_bOcclusion;
 	bool m_bFrustum;
+	bool m_bLod;
 
 	// カリング (compute)
 	VkDescriptorSetLayout m_cullSetLayout;

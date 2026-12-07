@@ -35,6 +35,7 @@ private:
 	void ToggleVSync();
 	void ToggleOcclusionCulling();
 	void ToggleFrustumCulling();
+	void ToggleLod();
 
 	// マウスによるビュー操作 (Tutorial10 の controls.cpp から移植)
 	void InitializeVP();
@@ -109,6 +110,7 @@ private:
 	uint32_t m_nStatDrawn;
 	uint32_t m_nStatOccluded;
 	uint32_t m_nStatFrustumCulled;
+	uint32_t m_nStatLodSkipped;
 	uint32_t m_nStatTriangles;
 	uint32_t m_nStatDrawCalls;
 	uint32_t m_nStatDrawCommands;

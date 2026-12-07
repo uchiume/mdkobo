@@ -109,7 +109,17 @@ struct MDKglTFNode
 	float scale[3];
 
 	float localMatrix[16];				// 親ノードからの変換
-	float worldMatrix[16];				// ルートからの変換 (親のワールド行列 * localMatrix)
+	float worldMatrix[16];				// ルートからの変換 (親のワールド行列 * localMatrix)。
+										// MSFT_lod の LOD ノード (とその子孫) は、元のノードの親の下に置いたときの値
+
+	// MSFT_lod : このノード自身が最も詳細な LOD 0 で、pLods が LOD 1, 2, ... のノード (詳細度の高い順)。
+	// LOD ノードはシーンの階層には入っていない。元のノードと入れ替えて (同じ親の下で、LOD ノード自身の変換と子で) 描く
+	unsigned int nLodCount;
+	const int* pLods;					// LOD 1, 2, ... のノードのインデックス (なければ NULL)
+	// extras の MSFT_screencoverage : LOD 0, 1, ... を使い始める画面占有率 (大きい順)。
+	// 例えば { 0.5, 0.2, 0.01 } なら LOD 0 は 0.5 以上、LOD 1 は 0.2 以上 0.5 未満、LOD 2 は 0.01 以上 0.2 未満で、0.01 未満は描かない
+	unsigned int nScreenCoverageCount;
+	const float* pScreenCoverages;		// (なければ NULL)
 };
 
 class MDKGLTF_API CMDKglTF {

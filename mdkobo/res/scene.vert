@@ -26,6 +26,8 @@ struct ObjectData {
 	vec4 BaseColor;
 	vec4 Sphere;		// bounding sphere in world space (used by culling)
 	uvec4 Draw;		// draw command index, first instance slot, model type, indexCount (used by culling)
+	vec4 LodSphere;		// MSFT_lod (used by culling)
+	vec4 Lod;		// MSFT_lod (used by culling)
 };
 layout(std430, binding = 2) readonly buffer Objects {
 	ObjectData objects[];

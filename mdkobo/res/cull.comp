@@ -1,11 +1,14 @@
 #version 450
 
-// GPU culling: frustum culling and the two-pass occlusion culling.
+// GPU culling: LOD selection (MSFT_lod), frustum culling and the two-pass occlusion culling.
 //
 // pass 0 (early) : draw the objects that were visible in the previous frame.
 // pass 1 (late)  : test every object against the depth pyramid built from the
 //                  early pass, draw the visible objects that were not drawn in
 //                  the early pass, and remember the visibility for the next frame.
+//
+// In both passes, objects of an LOD level that is not selected for the current screen
+// coverage are not drawn (LOD selection, see isLodSelected).
 //
 // In both passes, objects whose bounding sphere is outside the view frustum are
 // not drawn (frustum culling, as in the computecullandlod sample of Sascha Willems'
@@ -24,6 +27,8 @@ struct ObjectData {
 	vec4 BaseColor;
 	vec4 Sphere;		// bounding sphere in world space (xyz = center, w = radius)
 	uvec4 Draw;		// draw command index, first instance slot, model type, indexCount
+	vec4 LodSphere;		// MSFT_lod: bounding sphere of the whole LOD group in world space
+	vec4 Lod;		// MSFT_lod: min coverage, max coverage (negative: no limit), LOD level, 0
 };
 
 // Same layout as VkDrawIndexedIndirectCommand
@@ -56,6 +61,7 @@ layout(std430, binding = 3) buffer Stats {
 	uint statTriangles;
 	uint statFrustumCulled;
 	uint statDrawCalls;		// draw commands that drew at least one instance
+	uint statLodSkipped;		// objects not drawn because another LOD level is selected
 };
 
 // Depth pyramid (each texel holds the farthest depth of its area; sampled with a MAX reduction sampler)
@@ -80,7 +86,41 @@ layout(push_constant) uniform CullParams {
 	uint modelMask;		// bit n : model type n is shown
 	uint occlusionEnabled;
 	uint frustumEnabled;
+	uint lodEnabled;
 };
+
+// MSFT_lod: screen coverage of a sphere, as in Babylon.js (useLODScreenCoverage):
+// the projected area of the sphere (pi * (r / d)^2, scaled by the projection) divided by
+// the screen area. In NDC the screen is 2 x 2 and the sphere is an ellipse with the radii
+// (r / d) * P00 and (r / d) * P11. Returns a very large value when the camera is inside.
+float screenCoverage(vec4 sphere)
+{
+	vec3 c = (View * vec4(sphere.xyz, 1.0)).xyz;
+	float d2 = dot(c, c);
+	float r2 = sphere.w * sphere.w;
+	if (d2 <= r2)
+	{
+		return 3.0e38;
+	}
+	return 3.14159265 * r2 * P00 * P11 / (4.0 * d2);
+}
+
+// MSFT_lod: LOD level n of a group is drawn when coverages[n] <= coverage < coverages[n - 1]
+// (no upper limit for LOD 0). Below the last value nothing of the group is drawn.
+// With LOD switching off, only LOD 0 is drawn.
+bool isLodSelected(ObjectData object)
+{
+	if (lodEnabled == 0u)
+	{
+		return object.Lod.z == 0.0;
+	}
+	if (object.Lod.x <= 0.0 && object.Lod.y < 0.0)
+	{
+		return true;	// not in an LOD group (or a level that is always drawn)
+	}
+	float coverage = screenCoverage(object.LodSphere);
+	return coverage >= object.Lod.x && (object.Lod.y < 0.0 || coverage < object.Lod.y);
+}
 
 // Sphere against the 6 planes of the view frustum (same test as frustumCheck in
 // computecullandlod). The planes are built in view space (+z forward) from the
@@ -182,10 +222,12 @@ void main()
 
 	ObjectData object = objects[i];
 	bool modelShown = (modelMask & (1u << object.Draw.z)) != 0u;
+	bool lodSelected = isLodSelected(object);
 	bool inFrustum = frustumEnabled == 0u || isInFrustum(object.Sphere);
-	// The early pass also skips the objects that left the frustum since the previous frame.
-	// The test gives the same result in both passes, so the late pass knows what was drawn early.
-	bool drawnEarly = occlusionEnabled != 0u && modelShown && inFrustum && visibility[i] != 0u;
+	// The early pass also skips the objects that left the frustum or whose LOD level is no longer
+	// selected since the previous frame. The tests give the same results in both passes, so the
+	// late pass knows what was drawn early.
+	bool drawnEarly = occlusionEnabled != 0u && modelShown && lodSelected && inFrustum && visibility[i] != 0u;
 
 	bool draw;
 	if (pass == 0u)
@@ -195,6 +237,11 @@ void main()
 	else
 	{
 		bool visible = modelShown;
+		if (visible && !lodSelected)
+		{
+			visible = false;
+			atomicAdd(statLodSkipped, 1u);
+		}
 		if (visible && !inFrustum)
 		{
 			visible = false;

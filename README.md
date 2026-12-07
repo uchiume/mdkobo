@@ -13,6 +13,7 @@ It shows a textured cube (OBJ format) that is embedded in the executable as a re
   - Loads TGA textures (32-bit, uncompressed or RLE-compressed)
 - glTF 2.0 models (`.gltf` and `.glb`), loaded by the `mdkgltf` DLL with the [Microsoft glTF SDK](https://github.com/microsoft/glTF-SDK)
   - Reads meshes (positions, normals, `TEXCOORD_0`, indices), materials, and the node hierarchy
+  - Reads node-level `MSFT_lod` (the `ids` of the lower LOD nodes and the `MSFT_screencoverage` values in `extras`)
   - Triangle strips and fans are converted to triangle lists
   - Vertex data and indices shared by several primitives are read once and uploaded to the GPU once
   - Each node is drawn with its world matrix, and each primitive with its material's base color
@@ -22,12 +23,13 @@ It shows a textured cube (OBJ format) that is embedded in the executable as a re
   - Objects with the same geometry are drawn as instances of one indirect draw command (see [Instanced drawing](#instanced-drawing))
   - A compute shader counts the instances of each indirect draw command, and the commands are drawn with one `vkCmdDrawIndexedIndirect` per texture (`multiDrawIndirect`)
   - Both models use the same shaders and pipeline
+- Level of detail with `MSFT_lod`, selected on the GPU by screen coverage (see [Level of detail (MSFT_lod)](#level-of-detail-msft_lod))
 - Frustum culling on the GPU (see [Frustum culling](#frustum-culling))
 - Two-pass occlusion culling on the GPU (see [Occlusion culling](#occlusion-culling))
 - Models are drawn at the positions and sizes stored in the model data (they may overlap)
 - GLSL shaders are compiled to SPIR-V at build time
 - Mouse controls to orbit the camera around a target point, move (pan) the target point, and zoom in and out
-- Frame rate and culling statistics in the title bar, and keys to turn vertical sync, frustum culling, and occlusion culling on or off
+- Frame rate and culling statistics in the title bar, and keys to turn vertical sync, LOD switching, frustum culling, and occlusion culling on or off
 - Handles window resizing and minimizing (the swapchain is recreated, and the aspect ratio follows the window)
 
 ## Requirements
@@ -144,6 +146,7 @@ Close the window to exit.
 | Drag with the middle button | Move the target point across the screen (pan). The point under the cursor follows the cursor |
 | Mouse wheel | Move the camera closer to or farther from the target point (the field of view stays at 45°) |
 | `V` key | Turn vertical sync on or off (on at startup) |
+| `L` key | Turn LOD switching on or off (on at startup). When off, only LOD 0 (the most detailed level) is drawn |
 | `F` key | Turn frustum culling on or off (on at startup) |
 | `O` key | Turn occlusion culling on or off (on at startup when supported) |
 
@@ -152,12 +155,13 @@ Close the window to exit.
 The title bar shows the frame rate and the frame time, averaged every 0.5 seconds, the vertical sync state and the present mode in use, and the culling states and statistics of the previous frame. For example:
 
 ```
-MDKOBO - 60.0 fps (16.65 ms) - VSync ON (FIFO) - Frustum ON, Occlusion ON: 868/1201 drawn, 6 outside, 327 occluded, 649 draws (743 cmds), 0.36M tris
+MDKOBO - 60.0 fps (16.65 ms) - VSync ON (FIFO) - LOD ON, Frustum ON, Occlusion ON: 868/1201 drawn, 0 other LOD, 6 outside, 327 occluded, 649 draws (743 cmds), 0.36M tris
 ```
 
 | Item | Meaning |
 | --- | --- |
 | `868/1201 drawn` | Objects drawn / all objects (an object is one primitive of one node; the built-in cube is one object) |
+| `0 other LOD` | Objects that were not drawn because another LOD level of their group was selected (or the whole group was below the last screen coverage value) |
 | `6 outside` | Objects that were outside the view frustum and were not drawn |
 | `327 occluded` | Objects that were hidden behind other objects and were not drawn |
 | `649 draws` | Indirect draw commands that drew at least one instance, in the early and late passes together |
@@ -166,6 +170,18 @@ MDKOBO - 60.0 fps (16.65 ms) - VSync ON (FIFO) - Frustum ON, Occlusion ON: 868/1
 
 - With vertical sync on, the swapchain uses `FIFO`, so the frame rate is limited to the display's refresh rate.
 - With vertical sync off, the swapchain uses `MAILBOX` if available, otherwise `IMMEDIATE` (which may show tearing), so the frame rate shows how fast the scene can be drawn. The CPU and GPU then run at full load, so turn vertical sync back on when you finish measuring.
+
+### Level of detail (MSFT_lod)
+
+Nodes with the [`MSFT_lod`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Vendor/MSFT_lod) extension are drawn with the level of detail that fits their size on the screen. The node with the extension is LOD 0 (the most detailed level), and the nodes in its `ids` are LOD 1, 2, and so on. Each LOD node is drawn in place of the original node: under the same parent, with its own transform and its own children. The LOD nodes themselves are not part of the scene hierarchy.
+
+The levels are switched by the `MSFT_screencoverage` values in the node's `extras`, as in the example of the specification. With the values `[0.5, 0.2, 0.01]`, LOD 0 is drawn when the screen coverage is 0.5 or more, LOD 1 from 0.2 to 0.5, LOD 2 from 0.01 to 0.2, and nothing below 0.01. A value of 0 as the last value means that the last level is always drawn. The number of levels is the smaller of the number of LOD nodes plus one and the number of values. A node without `MSFT_screencoverage` is drawn with LOD 0 only, as by a viewer that does not support the extension.
+
+The specification does not define the screen coverage, so it is computed as in Babylon.js (`useLODScreenCoverage`): the projected area of the bounding sphere divided by the screen area, `π (r / d)² · P00 · P11 / 4`, where `r` is the radius, `d` is the distance from the camera to the center, and `P00`, `P11` are the scale factors of the projection. The sphere is the bounding sphere of all objects of LOD 0 in the group, so all levels of a group switch at the same time.
+
+The selection runs in the culling compute shader for every object, before the frustum and occlusion tests, in both the early and the late pass. Objects of a level that is not selected are counted as `other LOD` in the title bar. The `L` key turns the switching off to compare with LOD 0.
+
+Tested with the `MSFT_lod` samples of Babylon.js (`msft-lod.gltf`, `MSFT_lod_test.gltf`, and `MSFT_lod_complex_hierarchy.gltf`): the levels switch when zooming in and out, and LOD nodes with child hierarchies are drawn in place of the original node.
 
 ### Frustum culling
 
@@ -231,11 +247,11 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkobo\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid, and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information, model, texture, shaders) |
 | `mdkobo\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time) |
-| `mdkobo\res\cull.comp` | Compute shader for the early and late culling passes (frustum and occlusion culling). It counts the instances of the indirect draw commands and writes the instance lists |
+| `mdkobo\res\cull.comp` | Compute shader for the early and late culling passes (LOD selection, frustum culling, and occlusion culling). It counts the instances of the indirect draw commands and writes the instance lists |
 | `mdkobo\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
 | `mdkobo\res\cube.txt` | Cube model (OBJ format, with a `.txt` extension) |
 | `mdkobo\res\Cube.tga` | Cube texture |
-| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF with the glTF SDK and returns materials, meshes, shared vertex data and indices, and nodes as plain structures, so that `mdkobo` does not need to link the glTF SDK |
+| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF with the glTF SDK and returns materials, meshes, shared vertex data and indices, and nodes (with `MSFT_lod`) as plain structures, so that `mdkobo` does not need to link the glTF SDK |
 
 ## Known limitations
 
@@ -246,7 +262,8 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 - Texture mipmaps are not generated.
 - The built-in OBJ loader uses 16-bit indices, so OBJ models with more than 65,536 unique vertices are not displayed correctly.
 - The initial camera position and the light are fixed in the code.
-- Level of detail (LOD, including `MSFT_lod`) is not implemented yet.
+- `MSFT_lod` on materials is not supported. `MSFT_lod` on a node inside an LOD level (nested LODs) is ignored, and that node is drawn with its LOD 0.
+- LOD levels switch at the exact screen coverage values, without hysteresis, so an object near a threshold may switch back and forth while the camera moves.
 - Every combination of geometry and texture has its own indirect draw command, and commands whose instances are all culled are issued with `instanceCount = 0`. The commands are not compacted (for example with `vkCmdDrawIndexedIndirectCount`).
 
 ## License

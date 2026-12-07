@@ -54,6 +54,7 @@ CMDKView::CMDKView()
 	, m_nStatDrawn(0)
 	, m_nStatOccluded(0)
 	, m_nStatFrustumCulled(0)
+	, m_nStatLodSkipped(0)
 	, m_nStatTriangles(0)
 	, m_nStatDrawCalls(0)
 	, m_nStatDrawCommands(0)
@@ -133,6 +134,10 @@ LRESULT CALLBACK CMDKView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 			else if (wParam == 'F')
 			{
 				thisPtr->ToggleFrustumCulling();
+			}
+			else if (wParam == 'L')
+			{
+				thisPtr->ToggleLod();
 			}
 		}
 		break;
@@ -759,6 +764,7 @@ void CMDKView::Draw()
 	m_nStatDrawn = stats.nDrawnEarly + stats.nDrawnLate;
 	m_nStatOccluded = stats.nOccluded;
 	m_nStatFrustumCulled = stats.nFrustumCulled;
+	m_nStatLodSkipped = stats.nLodSkipped;
 	m_nStatTriangles = stats.nTriangles;
 	m_nStatDrawCalls = stats.nDrawCalls;
 	m_nStatDrawCommands = stats.nDrawCommands;
@@ -888,6 +894,15 @@ void CMDKView::ToggleFrustumCulling()
 	ResetFrameRate();
 }
 
+void CMDKView::ToggleLod()
+{
+	if (m_pScene != NULL)
+	{
+		m_pScene->SetLodEnabled(!m_pScene->IsLodEnabled());
+	}
+	ResetFrameRate();
+}
+
 void CMDKView::ResetFrameRate()
 {
 	::QueryPerformanceCounter(&m_fpsStart);
@@ -923,10 +938,11 @@ void CMDKView::UpdateFrameRate()
 			pszOcclusion = m_pScene->IsOcclusionCullingEnabled() ? _T("ON") : _T("OFF");
 		}
 		const TCHAR* pszFrustum = (m_pScene != NULL && m_pScene->IsFrustumCullingEnabled()) ? _T("ON") : _T("OFF");
-		TCHAR szTitle[256];
-		_stprintf_s(szTitle, _countof(szTitle), _T("MDKOBO - %.1f fps (%.2f ms) - VSync %s (%s) - Frustum %s, Occlusion %s: %u/%u drawn, %u outside, %u occluded, %u draws (%u cmds), %.2fM tris"),
+		const TCHAR* pszLod = (m_pScene != NULL && m_pScene->IsLodEnabled()) ? _T("ON") : _T("OFF");
+		TCHAR szTitle[512];
+		_stprintf_s(szTitle, _countof(szTitle), _T("MDKOBO - %.1f fps (%.2f ms) - VSync %s (%s) - LOD %s, Frustum %s, Occlusion %s: %u/%u drawn, %u other LOD, %u outside, %u occluded, %u draws (%u cmds), %.2fM tris"),
 			m_nFrames / dElapsed, dElapsed * 1000.0 / m_nFrames, m_bVSync ? _T("ON") : _T("OFF"), pszMode,
-			pszFrustum, pszOcclusion, m_nStatDrawn, m_nStatObjects, m_nStatFrustumCulled, m_nStatOccluded,
+			pszLod, pszFrustum, pszOcclusion, m_nStatDrawn, m_nStatObjects, m_nStatLodSkipped, m_nStatFrustumCulled, m_nStatOccluded,
 			m_nStatDrawCalls, m_nStatDrawCommands, m_nStatTriangles / 1000000.0);
 		::SetWindowText(m_hWnd, szTitle);
 		m_nFrames = 0;

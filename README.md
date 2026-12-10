@@ -62,6 +62,7 @@ any-folder\
 ├─ mdkobo\              <- this repository
 │   ├─ mdkobo.sln
 │   ├─ mdkobo\
+│   ├─ mdkvulkan\
 │   └─ mdkgltf\
 ├─ glTF-SDK\
 │   ├─ GLTFSDK\Inc\
@@ -86,7 +87,7 @@ cmake --build Build --config Release --target GLTFSDK
 
 ### Vulkan SDK location
 
-The project uses the Vulkan SDK in the folder given by the `VULKAN_SDK` environment variable (the include files, `vulkan-1.lib`, and `glslc.exe`). The Vulkan SDK installer sets this variable, so usually nothing has to be changed. In `mdkobo\mdkobo.vcxproj` it is used as:
+The `mdkvulkan` project uses the Vulkan SDK in the folder given by the `VULKAN_SDK` environment variable (the include files, `vulkan-1.lib`, and `glslc.exe`). The Vulkan SDK installer sets this variable, so usually nothing has to be changed. `mdkobo` itself does not use the Vulkan SDK. In `mdkvulkan\mdkvulkan.vcxproj` it is used as:
 
 ```xml
 <PropertyGroup Label="UserMacros">
@@ -98,7 +99,7 @@ If the variable is not set, the build stops with the error "The VULKAN_SDK envir
 
 ## Building
 
-Open `mdkobo.sln` in Visual Studio and build the `Debug` or `Release` configuration for the `x64` platform. The solution builds `mdkgltf` first, because `mdkobo` depends on it.
+Open `mdkobo.sln` in Visual Studio and build the `Debug` or `Release` configuration for the `x64` platform. The solution builds `mdkgltf`, `mdkvulkan`, and `mdkobo` in this order, because `mdkobo` depends on `mdkvulkan` and `mdkvulkan` depends on `mdkgltf`.
 
 To build from the command line:
 
@@ -111,6 +112,7 @@ The output is written to `x64\Debug\` or `x64\Release\`:
 | File | Contents |
 | --- | --- |
 | `mdkobo.exe` | The viewer |
+| `mdkvulkan.dll` | Vulkan renderer (with the shaders and the cube as resources). Keep it in the same folder as `mdkobo.exe` |
 | `mdkgltf.dll` | glTF loader. Keep it in the same folder as `mdkobo.exe` |
 
 > The x86 (Win32) configurations are not supported.
@@ -243,14 +245,16 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | File | Contents |
 | --- | --- |
 | `mdkobo\mdkobo.cpp` | Entry point (takes the mode and the glTF file name from the command line) and message loop |
-| `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls, Vulkan device, swapchain (with vertical sync switching), the early and late render passes, frame recording, and the title bar display |
-| `mdkobo\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid, and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
-| `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information, model, texture, shaders) |
-| `mdkobo\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time) |
-| `mdkobo\res\cull.comp` | Compute shader for the early and late culling passes (LOD selection, frustum culling, and occlusion culling). It counts the instances of the indirect draw commands and writes the instance lists |
-| `mdkobo\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
-| `mdkobo\res\cube.txt` | Cube model (OBJ format, with a `.txt` extension) |
-| `mdkobo\res\Cube.tga` | Cube texture |
+| `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls (camera), frame rate measurement, and the title bar display. It draws through `CMDKVulkan` and does not use Vulkan itself |
+| `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information) |
+| `mdkvulkan\mdkvulkan.cpp` / `.h` | `CMDKVulkan` (DLL): Vulkan device, swapchain (with vertical sync switching), the early and late render passes, and frame recording. The header has no Vulkan types, so that `mdkobo` does not need the Vulkan SDK |
+| `mdkvulkan\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid, and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
+| `mdkvulkan\mdkvulkan.rc` / `resource.h` | Resources of the DLL (model, texture, shaders) |
+| `mdkvulkan\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time) |
+| `mdkvulkan\res\cull.comp` | Compute shader for the early and late culling passes (LOD selection, frustum culling, and occlusion culling). It counts the instances of the indirect draw commands and writes the instance lists |
+| `mdkvulkan\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
+| `mdkvulkan\res\cube.txt` | Cube model (OBJ format, with a `.txt` extension) |
+| `mdkvulkan\res\Cube.tga` | Cube texture |
 | `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF with the glTF SDK and returns materials, meshes, shared vertex data and indices, and nodes (with `MSFT_lod`) as plain structures, so that `mdkobo` does not need to link the glTF SDK |
 
 ## Known limitations

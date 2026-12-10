@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+﻿#include "framework.h"
 #include "mdkgltf.h"
 #include "mdkscene.h"
 #include <glm/gtc/matrix_transform.hpp>
@@ -12,7 +12,7 @@
 
 #include "resource.h"
 
-extern HINSTANCE g_hInst;
+extern HINSTANCE g_hInst;	// mdkvulkan.dll (シェーダーと立方体はこの DLL のリソース)
 
 #pragma pack(push, 1)
 struct TargaHeader

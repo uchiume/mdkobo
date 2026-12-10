@@ -69,9 +69,7 @@
   <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
-  <PropertyGroup Label="UserMacros">
-    <VulkanSDKDir>$(VULKAN_SDK)</VulkanSDKDir>
-  </PropertyGroup>
+  <PropertyGroup Label="UserMacros" />
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
@@ -107,7 +105,7 @@
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>..\mdkgltf;..\..\thirdparty\glm;$(VulkanSDKDir)\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>..\mdkvulkan;..\..\thirdparty\glm;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
@@ -117,12 +115,9 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>
-      <AdditionalLibraryDirectories>$(SolutionDir)$(Platform)\$(Configuration);$(VulkanSDKDir)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>vulkan-1.lib;mdkgltf.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(SolutionDir)$(Platform)\$(Configuration);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>mdkvulkan.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
-    <ResourceCompile>
-      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-    </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
@@ -131,7 +126,7 @@
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>..\mdkgltf;..\..\thirdparty\glm;$(VulkanSDKDir)\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>..\mdkvulkan;..\..\thirdparty\glm;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
@@ -140,17 +135,13 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>$(SolutionDir)$(Platform)\$(Configuration);$(VulkanSDKDir)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>vulkan-1.lib;mdkgltf.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(SolutionDir)$(Platform)\$(Configuration);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>mdkvulkan.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>
     </Link>
-    <ResourceCompile>
-      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-    </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="mdkobo.cpp" />
-    <ClCompile Include="mdkscene.cpp" />
     <ClCompile Include="mdkview.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>
@@ -160,36 +151,9 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="mdkscene.h" />
     <ClInclude Include="mdkview.h" />
     <ClInclude Include="pch.h" />
     <ClInclude Include="resource.h" />
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="res\cube.txt" />
-    <None Include="res\Cube.tga" />
-  </ItemGroup>
-  <ItemGroup>
-    <CustomBuild Include="res\cull.comp">
-      <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
-      <Message>Compiling shader %(Filename)%(Extension)</Message>
-      <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
-    </CustomBuild>
-    <CustomBuild Include="res\depthreduce.comp">
-      <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
-      <Message>Compiling shader %(Filename)%(Extension)</Message>
-      <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
-    </CustomBuild>
-    <CustomBuild Include="res\scene.frag">
-      <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
-      <Message>Compiling shader %(Filename)%(Extension)</Message>
-      <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
-    </CustomBuild>
-    <CustomBuild Include="res\scene.vert">
-      <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
-      <Message>Compiling shader %(Filename)%(Extension)</Message>
-      <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
-    </CustomBuild>
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="mdkobo.rc" />
@@ -197,10 +161,6 @@
   <ItemGroup>
     <Image Include="res\mdkobo.ico" />
   </ItemGroup>
-  <!-- The Vulkan SDK installer sets the VULKAN_SDK environment variable -->
-  <Target Name="CheckVulkanSDK" BeforeTargets="PrepareForBuild">
-    <Error Condition="'$(VULKAN_SDK)' == ''" Text="The VULKAN_SDK environment variable is not set. Install the Vulkan SDK (https://vulkan.lunarg.com/) and restart Visual Studio." />
-  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

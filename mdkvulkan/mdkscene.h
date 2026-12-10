@@ -47,7 +47,7 @@ struct PackedVertex
 	}
 };
 
-// CMDKView が作成した Vulkan のオブジェクトと、デバイスで使える機能
+// CMDKVulkan が作成した Vulkan のオブジェクトと、デバイスで使える機能
 struct MDKVulkanContext
 {
 	VkPhysicalDevice physicalDevice;

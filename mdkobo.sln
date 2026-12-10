@@ -1,14 +1,19 @@
 ﻿
 Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
-VisualStudioVersion = 17.14.37806.7 d17.14
+VisualStudioVersion = 17.14.37806.7
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "mdkobo", "mdkobo\mdkobo.vcxproj", "{E99C6682-FAFB-4997-8C26-BC84C70B87AA}"
 	ProjectSection(ProjectDependencies) = postProject
-		{71C66B45-EA46-4472-9D35-35408F113142} = {71C66B45-EA46-4472-9D35-35408F113142}
+		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5} = {F90105DD-83D9-4536-ACA3-CBAC8885FCD5}
 	EndProjectSection
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "mdkgltf", "mdkgltf\mdkgltf.vcxproj", "{71C66B45-EA46-4472-9D35-35408F113142}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "mdkvulkan", "mdkvulkan\mdkvulkan.vcxproj", "{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}"
+	ProjectSection(ProjectDependencies) = postProject
+		{71C66B45-EA46-4472-9D35-35408F113142} = {71C66B45-EA46-4472-9D35-35408F113142}
+	EndProjectSection
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -34,6 +39,14 @@ Global
 		{71C66B45-EA46-4472-9D35-35408F113142}.Release|x64.Build.0 = Release|x64
 		{71C66B45-EA46-4472-9D35-35408F113142}.Release|x86.ActiveCfg = Release|Win32
 		{71C66B45-EA46-4472-9D35-35408F113142}.Release|x86.Build.0 = Release|Win32
+		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Debug|x64.ActiveCfg = Debug|x64
+		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Debug|x64.Build.0 = Debug|x64
+		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Debug|x86.ActiveCfg = Debug|Win32
+		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Debug|x86.Build.0 = Debug|Win32
+		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Release|x64.ActiveCfg = Release|x64
+		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Release|x64.Build.0 = Release|x64
+		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Release|x86.ActiveCfg = Release|Win32
+		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Release|x86.Build.0 = Release|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

@@ -5,32 +5,13 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <vector>
 #include <string>
-#include <sstream>
 #include <cfloat>
 #include <algorithm>
 #include <tuple>
 
 #include "resource.h"
 
-extern HINSTANCE g_hInst;	// mdkvulkan.dll (シェーダーと立方体はこの DLL のリソース)
-
-#pragma pack(push, 1)
-struct TargaHeader
-{
-	unsigned char idLength;
-	unsigned char colorMapType;
-	unsigned char imageType;
-	unsigned short colorMapOrigin;
-	unsigned short colorMapLength;
-	unsigned char colorMapDepth;
-	unsigned short xOrigin;
-	unsigned short yOrigin;
-	unsigned short width;
-	unsigned short height;
-	unsigned char bpp;
-	unsigned char descriptor;
-};
-#pragma pack(pop)
+extern HINSTANCE g_hInst;	// mdkvulkan.dll (シェーダーはこの DLL のリソース)
 
 // シェーダーの SceneUniforms ブロック (std140) と同じ並び。フレームごとに 1 回書き換える
 struct SceneUniforms
@@ -94,7 +75,6 @@ CMDKScene::CMDKScene()
 	, m_uniformBuffer(VK_NULL_HANDLE)
 	, m_uniformMemory(VK_NULL_HANDLE)
 	, m_sampler(VK_NULL_HANDLE)
-	, m_bglTFLoaded(false)
 	, m_View(1.0f)
 	, m_Projection(1.0f)
 	, m_vertexBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
@@ -143,12 +123,10 @@ CMDKScene::~CMDKScene()
 {
 }
 
-// Init の前に呼ぶ。ファイルを読むだけで、GPU のデータは Init で作る
-bool CMDKScene::LoadglTF(const TCHAR* pszName)
+// Init の前に呼ぶ。ファイルは Init で読む (CMDKglTF は 1 つしか読んでおけないので、リソースの立方体の後に読む)
+void CMDKScene::SetglTFFile(const TCHAR* pszName)
 {
-	CMDKglTF* pglTF = CMDKglTF::GetInstance();
-	m_bglTFLoaded = (pglTF != NULL) && pglTF->LoadglTF(pszName);
-	return m_bglTFLoaded;
+	m_glTFFile = (pszName != NULL) ? pszName : _T("");
 }
 
 bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
@@ -180,12 +158,12 @@ bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
 		return false;
 	}
 
-	if (!CreateDescriptorPool())
+	if (!CreateDescriptorSetLayout())
 	{
 		return false;
 	}
 
-	// LoadObjFromBuffer は V 座標を反転するので、繰り返しで 0..1 に折り返す
+	// 全テクスチャで共通のサンプラー (glTF の sampler は使わない)。ミップマップがあれば使う
 	VkSamplerCreateInfo samplerInfo = {};
 	samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
 	samplerInfo.magFilter = VK_FILTER_LINEAR;
@@ -194,7 +172,7 @@ bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
 	samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-	samplerInfo.maxLod = 0.0f;
+	samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
 	if (vkCreateSampler(m_context.device, &samplerInfo, NULL, &m_sampler) != VK_SUCCESS)
 	{
 		return false;
@@ -203,7 +181,7 @@ bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
 	// 0 番のテクスチャ : テクスチャのないマテリアルは白を使い、BaseColor だけで色を決める
 	static const unsigned char white[4] = { 255, 255, 255, 255 };
 	uint32_t nWhite = 0;
-	if (!CreateTexture(white, 1, 1, &nWhite))
+	if (!CreateTexture(VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, white, sizeof(white), &nWhite))
 	{
 		return false;
 	}
@@ -218,13 +196,16 @@ bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
 		return false;
 	}
 
-	if (!LoadResourceModel(IDR_CUBE_OBJ, IDR_CUBE_TGA, &m_models[MDK_MODEL_RESOURCE]))
+	// リソースの立方体 (mdkgltf.dll のリソースの Cube.gltf) と、指定された glTF ファイルを順に読む。
+	// CMDKglTF は最後に読んだ 1 つだけを持っているので、読むたびに描画単位とテクスチャを作る。
+	// どちらかが読めなくても、もう一方だけで続ける
+	CMDKglTF* pglTF = CMDKglTF::GetInstance();
+	if (!pglTF->LoadglTFResource(_T("Cube.gltf")) || !LoadglTFModel(&m_models[MDK_MODEL_RESOURCE]))
 	{
-		return false;
+		m_models[MDK_MODEL_RESOURCE].items.clear();
+		m_models[MDK_MODEL_RESOURCE].bLoaded = false;
 	}
-
-	// glTF は読めなくても、リソースのモデルだけで続ける
-	if (m_bglTFLoaded && !LoadglTFModel(&m_models[MDK_MODEL_GLTF]))
+	if (!m_glTFFile.empty() && (!pglTF->LoadglTF(m_glTFFile.c_str()) || !LoadglTFModel(&m_models[MDK_MODEL_GLTF])))
 	{
 		m_models[MDK_MODEL_GLTF].items.clear();
 		m_models[MDK_MODEL_GLTF].bLoaded = false;
@@ -347,41 +328,55 @@ glm::vec4 CMDKScene::ComputeSphere(const glm::vec3& vMin, const glm::vec3& vMax,
 	return glm::vec4(center, glm::length(wMax - center));
 }
 
-bool CMDKScene::LoadTexture(int nResID, uint32_t* pnTexture)
+// 画素データ (ミップマップのレベル 0, 1, ... の順に詰めたもの) からテクスチャを作り、m_textures に追加する。
+// format は VK_FORMAT_R8G8B8A8_UNORM (1 画素 4 バイト) か、BC1 - BC3 (4x4 画素のブロックごとに 8 か 16 バイト)
+bool CMDKScene::CreateTexture(VkFormat format, uint32_t nWidth, uint32_t nHeight, uint32_t nMipCount, const void* pData, VkDeviceSize nDataSize, uint32_t* pnTexture)
 {
-	char* pData = NULL;
-	unsigned int nSize = 0;
-	if (!LoadBinary(g_hInst, nResID, &pData, &nSize))
+	// レベルごとのコピーの範囲。データが足りなければ、そこまでのレベルにする
+	uint32_t nBlockSize = 0;	// 0 なら圧縮されていない (1 画素 4 バイト)
+	if (format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK)
+	{
+		nBlockSize = 8;
+	}
+	else if (format == VK_FORMAT_BC2_UNORM_BLOCK || format == VK_FORMAT_BC3_UNORM_BLOCK)
+	{
+		nBlockSize = 16;
+	}
+	std::vector<VkBufferImageCopy> regions;
+	VkDeviceSize nOffset = 0;
+	uint32_t w = nWidth, h = nHeight;
+	for (uint32_t level = 0; level < nMipCount; level++)
+	{
+		VkDeviceSize nSize = (nBlockSize > 0) ? (VkDeviceSize)((w + 3) / 4) * ((h + 3) / 4) * nBlockSize : (VkDeviceSize)w * h * 4;
+		if (nOffset + nSize > nDataSize)
+		{
+			break;
+		}
+		VkBufferImageCopy region = {};
+		region.bufferOffset = nOffset;
+		region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
+		region.imageExtent = { w, h, 1 };
+		regions.push_back(region);
+		nOffset += nSize;
+		if (w == 1 && h == 1)
+		{
+			break;
+		}
+		w = (std::max)(1u, w / 2);
+		h = (std::max)(1u, h / 2);
+	}
+	if (regions.empty())
 	{
 		return false;
 	}
-
-	unsigned char* pImage = NULL;
-	unsigned short sWidth = 0;
-	unsigned short sHeight = 0;
-	unsigned int nImageSize = LoadTGAFromBuffer(pData, nSize, &pImage, &sWidth, &sHeight);
-	delete[] pData;
-	if (nImageSize == 0)
-	{
-		return false;
-	}
-
-	bool bResult = CreateTexture(pImage, sWidth, sHeight, pnTexture);
-	delete[] pImage;
-	return bResult;
-}
-
-// RGBA の画素からテクスチャを作り、m_textures に追加する
-bool CMDKScene::CreateTexture(const unsigned char* pPixels, uint32_t nWidth, uint32_t nHeight, uint32_t* pnTexture)
-{
-	VkDeviceSize nImageSize = (VkDeviceSize)nWidth * nHeight * 4;
+	uint32_t nLevels = (uint32_t)regions.size();
 	MDKTexture texture = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
 
 	// 画素データをステージングバッファに置いて、GPU 側のイメージにコピーする
 	VkBuffer stagingBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
-	if (!CreateBuffer(nImageSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, pPixels, &stagingBuffer, &stagingMemory))
+	if (!CreateBuffer(nOffset, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, pData, &stagingBuffer, &stagingMemory))
 	{
 		vkDestroyBuffer(m_context.device, stagingBuffer, NULL);
 		vkFreeMemory(m_context.device, stagingMemory, NULL);
@@ -391,9 +386,9 @@ bool CMDKScene::CreateTexture(const unsigned char* pPixels, uint32_t nWidth, uin
 	VkImageCreateInfo imageInfo = {};
 	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	imageInfo.imageType = VK_IMAGE_TYPE_2D;
-	imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+	imageInfo.format = format;
 	imageInfo.extent = { nWidth, nHeight, 1 };
-	imageInfo.mipLevels = 1;
+	imageInfo.mipLevels = nLevels;
 	imageInfo.arrayLayers = 1;
 	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 	imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -423,7 +418,7 @@ bool CMDKScene::CreateTexture(const unsigned char* pPixels, uint32_t nWidth, uin
 		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barrier.image = texture.image;
-		barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, nLevels, 0, 1 };
 
 		barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 		barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -431,10 +426,7 @@ bool CMDKScene::CreateTexture(const unsigned char* pPixels, uint32_t nWidth, uin
 		barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
 
-		VkBufferImageCopy region = {};
-		region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-		region.imageExtent = { nWidth, nHeight, 1 };
-		vkCmdCopyBufferToImage(commandBuffer, stagingBuffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		vkCmdCopyBufferToImage(commandBuffer, stagingBuffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, nLevels, regions.data());
 
 		barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 		barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -454,8 +446,8 @@ bool CMDKScene::CreateTexture(const unsigned char* pPixels, uint32_t nWidth, uin
 		viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 		viewInfo.image = texture.image;
 		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-		viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
-		viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		viewInfo.format = format;
+		viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, nLevels, 0, 1 };
 		// デスクリプタセットは物体データのバッファができてから BuildGPUScene で作る
 		bResult = vkCreateImageView(m_context.device, &viewInfo, NULL, &texture.view) == VK_SUCCESS;
 	}
@@ -501,68 +493,7 @@ void CMDKScene::DestroyBuffer(MDKBuffer* pBuffer)
 	pBuffer->memory = VK_NULL_HANDLE;
 }
 
-// 頂点 (位置, 法線, UV) とインデックスは、全モデルで共通のバッファに追加する (BuildGPUScene で GPU に置く)
-bool CMDKScene::LoadResourceModel(int nObjResID, int nTgaResID, MDKModel* pModel)
-{
-	uint32_t nTexture = 0;
-	if (!LoadTexture(nTgaResID, &nTexture))
-	{
-		return false;
-	}
-
-	char* pszObj = NULL;
-	if (!LoadShader(g_hInst, nObjResID, &pszObj))
-	{
-		return false;
-	}
-
-	std::vector<unsigned int> vertexIndices, uvIndices, normalIndices;
-	std::vector<Vec3> temp_vertices;
-	std::vector<Vec2> temp_uvs;
-	std::vector<Vec3> temp_normals;
-	Vec3 vMax, vMin;
-	int nMode = LoadObjFromBuffer(1.0f, pszObj, vertexIndices, uvIndices, normalIndices, temp_vertices, temp_uvs, temp_normals, &vMax, &vMin);
-	delete[] pszObj;
-	if (nMode == 0)
-	{
-		return false;
-	}
-
-	std::vector<Vec3> vertices;
-	std::vector<Vec2> uvs;
-	std::vector<Vec3> normals;
-	if (!ExtractObjModel(vertexIndices, uvIndices, normalIndices, temp_vertices, temp_uvs, temp_normals, vertices, uvs, normals))
-	{
-		return false;
-	}
-	// 同じ頂点をまとめて、頂点 (位置, 法線, UV) とインデックスに分ける
-	std::vector<unsigned short> indices;
-	std::vector<float> indexed_vertices;
-	if (!ReIndexObjModel(vertices, uvs, normals, indices, indexed_vertices))
-	{
-		return false;
-	}
-
-	MDKDrawItem item;
-	item.nVertexOffset = (int32_t)(m_vertexData.size() / 8);
-	item.nFirstIndex = (uint32_t)m_indexData.size();
-	item.nIndexCount = (uint32_t)indices.size();
-	item.nTexture = nTexture;
-	item.Model = glm::mat4(1.0f);
-	item.BaseColor = glm::vec4(1.0f);
-	item.Sphere = ComputeSphere(glm::vec3(vMin.x, vMin.y, vMin.z), glm::vec3(vMax.x, vMax.y, vMax.z), item.Model);
-	item.LodSphere = item.Sphere;
-	item.Lod = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);	// LOD グループに入っていない
-	pModel->items.push_back(item);
-
-	m_vertexData.insert(m_vertexData.end(), indexed_vertices.begin(), indexed_vertices.end());
-	m_indexData.insert(m_indexData.end(), indices.begin(), indices.end());
-
-	pModel->bLoaded = true;
-	return true;
-}
-
-// LoadglTF で読んだ glTF から、描画単位と頂点・インデックスを作る。
+// CMDKglTF に読んだ glTF から、描画単位と頂点・インデックスとテクスチャを作る。
 // glTF の頂点データ (GetVertexData) は共通の頂点バッファに 1 回だけ入れ、それを使う primitive は vertexOffset で参照する
 bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 {
@@ -639,6 +570,55 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 		}
 	}
 
+	// glTF の texture -> m_textures のインデックス。使われている画像だけを、最初に使われたときにテクスチャにする。
+	// 同じ画像を使う texture は同じテクスチャにする。読めない画像や、GPU が使えない形式は白 (0 番) にする
+	std::map<int, uint32_t> imageTextures;
+	auto getTexture = [&](int nglTFTexture) -> uint32_t
+	{
+		MDKglTFTexture texture;
+		if (nglTFTexture < 0 || !pglTF->GetTexture(nglTFTexture, &texture) || texture.nImage < 0)
+		{
+			return 0;
+		}
+		auto it = imageTextures.find(texture.nImage);
+		if (it != imageTextures.end())
+		{
+			return it->second;
+		}
+
+		uint32_t nResult = 0;
+		MDKglTFImage image;
+		if (pglTF->GetImage(texture.nImage, &image) && image.pData != NULL)
+		{
+			VkFormat format = VK_FORMAT_UNDEFINED;
+			switch (image.format)
+			{
+			case MDKGLTF_IMAGE_RGBA8:
+				format = VK_FORMAT_R8G8B8A8_UNORM;
+				break;
+			case MDKGLTF_IMAGE_BC1:
+				format = m_context.bTextureCompressionBC ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+				break;
+			case MDKGLTF_IMAGE_BC2:
+				format = m_context.bTextureCompressionBC ? VK_FORMAT_BC2_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+				break;
+			case MDKGLTF_IMAGE_BC3:
+				format = m_context.bTextureCompressionBC ? VK_FORMAT_BC3_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+				break;
+			default:
+				break;
+			}
+			uint32_t nCreated = 0;
+			if (format != VK_FORMAT_UNDEFINED
+				&& CreateTexture(format, image.nWidth, image.nHeight, image.nMipCount, image.pData, image.nDataSize, &nCreated))
+			{
+				nResult = nCreated;
+			}
+		}
+		imageTextures[texture.nImage] = nResult;
+		return nResult;
+	};
+
 	// シーンのルートからノードをたどり、メッシュを持つノードの primitive を描画の単位にする。
 	// MSFT_lod のノード (extras に MSFT_screencoverage があるもの) は LOD グループにする。
 	// LOD 0 はそのノードと子孫、LOD 1, 2, ... は ids のノードと子孫で、元のノードと入れ替えて描く。
@@ -713,13 +693,18 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 			item.nVertexOffset = vertexOffset[primitive.nVertexData];
 			item.nFirstIndex = info.nFirstIndex;
 			item.nIndexCount = primitive.nIndexCount;
-			item.nTexture = 0;	// glTF のテクスチャはまだ使わない (白)
+			item.nTexture = 0;	// テクスチャがなければ白
 			item.Model = glm::make_mat4(node.worldMatrix);
 			item.BaseColor = glm::vec4(1.0f);
 			MDKglTFMaterial material;
 			if (primitive.nMaterial >= 0 && pglTF->GetMaterial(primitive.nMaterial, &material))
 			{
 				item.BaseColor = glm::make_vec4(material.baseColorFactor);
+				// 頂点の UV は TEXCOORD_0 だけを読んでいるので、ほかの UV を使うテクスチャは使わない
+				if (primitive.pTexCoords != NULL && material.nBaseColorTexCoord == 0)
+				{
+					item.nTexture = getTexture(material.nBaseColorTexture);
+				}
 			}
 			item.Sphere = ComputeSphere(info.vMin, info.vMax, item.Model);
 			item.LodSphere = item.Sphere;
@@ -933,56 +918,24 @@ bool CMDKScene::BuildGPUScene()
 		return false;
 	}
 
-	// テクスチャごとのデスクリプタセット (SceneUniforms、テクスチャ、物体データ、インスタンスの物体番号)
+	// テクスチャごとのデスクリプタセット (SceneUniforms、テクスチャ、物体データ、インスタンスの物体番号)。
+	// 作れなかったテクスチャ (view がない) は描画単位から使われていないので飛ばす
+	uint32_t nSets = 0;
+	for (const MDKTexture& texture : m_textures)
+	{
+		nSets += (texture.view != VK_NULL_HANDLE) ? 1 : 0;
+	}
+	if (nSets == 0 || !CreateDescriptorPool(nSets))
+	{
+		return false;
+	}
 	for (MDKTexture& texture : m_textures)
 	{
-		if (texture.view == VK_NULL_HANDLE || !AllocateDescriptorSet(texture.view, &texture.descriptorSet))
+		if (texture.view != VK_NULL_HANDLE && !AllocateDescriptorSet(texture.view, &texture.descriptorSet))
 		{
 			return false;
 		}
 	}
-
-	return true;
-}
-
-bool CMDKScene::LoadShader(HINSTANCE hInst, int nResID, char** ppBuf)
-{
-	HRSRC hRes = ::FindResourceA(hInst, MAKEINTRESOURCEA(nResID), "TEXTFILE");
-	if (hRes == NULL)
-	{
-		return false;
-	}
-	DWORD dwSize = ::SizeofResource(hInst, hRes);
-	if (dwSize == 0)
-	{
-		return false;
-	}
-	HGLOBAL hMem = ::LoadResource(hInst, hRes);
-	if (hMem == NULL)
-	{
-		return false;
-	}
-	LPVOID pMem = ::LockResource(hMem);
-	if (pMem == NULL)
-	{
-		::FreeResource(hMem);
-		return false;
-	}
-
-	char* pBuf = new char[dwSize + 1];
-
-	if (pBuf == NULL)
-	{
-		::FreeResource(hMem);
-		return false;
-	}
-
-	strncpy_s(pBuf, dwSize + 1, (char*)pMem, (size_t)dwSize);
-
-	pBuf[dwSize] = '\0';
-	*ppBuf = pBuf;
-
-	::FreeResource(hMem);
 
 	return true;
 }
@@ -1150,10 +1103,7 @@ bool CMDKScene::CreatePipeline(int nVertResID, int nFragResID)
 	return bResult;
 }
 
-// テクスチャごとにデスクリプタセットを 1 つ使う。足りなくなったら MAX_TEXTURES を増やす
-static const uint32_t MAX_TEXTURES = 64;
-
-bool CMDKScene::CreateDescriptorPool()
+bool CMDKScene::CreateDescriptorSetLayout()
 {
 	// binding 0 : SceneUniforms, binding 1 : myTextureSampler, binding 2 : Objects (物体データ), binding 3 : Instances (インスタンスの物体番号)
 	VkDescriptorSetLayoutBinding bindings[4] = {};
@@ -1183,14 +1133,20 @@ bool CMDKScene::CreateDescriptorPool()
 		return false;
 	}
 
+	return true;
+}
+
+// テクスチャごとにデスクリプタセットを 1 つ使う。テクスチャを作り終えてから、その数で作る
+bool CMDKScene::CreateDescriptorPool(uint32_t nSets)
+{
 	VkDescriptorPoolSize poolSizes[3] = {
-		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, MAX_TEXTURES },
-		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_TEXTURES },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * MAX_TEXTURES },
+		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nSets },
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nSets },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * nSets },
 	};
 	VkDescriptorPoolCreateInfo poolInfo = {};
 	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	poolInfo.maxSets = MAX_TEXTURES;
+	poolInfo.maxSets = nSets;
 	poolInfo.poolSizeCount = 3;
 	poolInfo.pPoolSizes = poolSizes;
 	if (vkCreateDescriptorPool(m_context.device, &poolInfo, NULL, &m_descriptorPool) != VK_SUCCESS)
@@ -1332,337 +1288,6 @@ void CMDKScene::EndOneTimeCommands(VkCommandBuffer commandBuffer)
 	vkQueueWaitIdle(m_context.queue);
 
 	vkFreeCommandBuffers(m_context.device, m_context.commandPool, 1, &commandBuffer);
-}
-
-unsigned int CMDKScene::LoadTGAFromBuffer(char* buff, unsigned int nSize, unsigned char** ppbuf, unsigned short* psWidth, unsigned short* psHeight)
-{
-	int width, height, bpp, imageSize;
-	unsigned char* targaImage;
-
-	if (nSize < sizeof(TargaHeader))
-	{
-		return 0;
-	}
-	TargaHeader header;
-	memcpy_s(&header, 18, buff, 18);
-	width = (int)header.width;
-	height = (int)header.height;
-	imageSize = width * height * 4;
-	bpp = header.bpp;
-	if (bpp != 32)
-	{
-		return 0;
-	}
-
-	if (header.imageType != 2 && header.imageType != 10)
-	{
-		return 0;
-	}
-	char* pPos = buff + 18 + header.idLength;
-	char* pEnd = buff + nSize;
-	if (header.imageType == 2 && pEnd - pPos < imageSize)
-	{
-		return 0;
-	}
-	targaImage = new unsigned char[imageSize];
-	if (!targaImage)
-	{
-		return 0;
-	}
-	int bytePerPixel = bpp / 8;
-	if (header.imageType == 2)
-	{
-		errno_t err = memcpy_s(targaImage, imageSize, pPos, imageSize);
-		if (err != 0) {
-			delete[] targaImage;
-			return 0;
-		}
-	}
-	else
-	{
-
-		int nPixel = 0;
-		int nPixelCount = width * height;
-		while (nPixel < nPixelCount)
-		{
-			if (pPos >= pEnd)
-			{
-				delete[] targaImage;
-				return 0;
-			}
-			unsigned char packet = (unsigned char)*pPos++;
-			int count = (packet & 0x7F) + 1;
-			bool bRepeat = (packet & 0x80) != 0;
-			int nDataSize = bRepeat ? bytePerPixel : count * bytePerPixel;
-			if (nPixel + count > nPixelCount || pEnd - pPos < nDataSize)
-			{
-				delete[] targaImage;
-				return 0;
-			}
-			for (int i = 0; i < count; i++)
-			{
-				memcpy(targaImage + (nPixel + i) * bytePerPixel, bRepeat ? pPos : pPos + i * bytePerPixel, bytePerPixel);
-			}
-			pPos += nDataSize;
-			nPixel += count;
-		}
-	}
-	unsigned int temp;
-	// swap BGR(A) to RGB(A)
-	for (int i = 0; i < imageSize; i += bytePerPixel) {
-		temp = targaImage[i];
-		targaImage[i] = targaImage[i+2];
-		targaImage[i+2] = temp;
-	}
-	*ppbuf = targaImage;
-	*psWidth = width;
-	*psHeight = height;
-
-	return imageSize;
-}
-
-int CMDKScene::LoadObjFromBuffer(float fScale, char* buff, std::vector<unsigned int>& vertexIndices, std::vector<unsigned int>& uvIndices, std::vector<unsigned int>& normalIndices, std::vector<Vec3>& temp_vertices, std::vector<Vec2>& temp_uvs, std::vector<Vec3>& temp_normals, Vec3* pMax, Vec3* pMin)
-{
-	int nMode = 0;	// auto detect
-	float fXmax, fXmin, fYmax, fYmin, fZmax, fZmin;
-	fXmax = -FLT_MAX; fXmin = FLT_MAX; fYmax = -FLT_MAX; fYmin = FLT_MAX; fZmax = -FLT_MAX; fZmin = FLT_MAX;
-
-	std::string str(buff);
-	std::istringstream stream(str);
-	std::string field;
-	char delimiter = '\n';
-
-	while (std::getline(stream, field, delimiter))
-	{
-		if (field.substr(0, 2) == "v ")
-		{
-			Vec3 vertex;
-			int nPos = (int)field.find(' ', 0);
-			std::string val = field.substr(nPos + 1);
-			int res = sscanf_s(val.c_str(), "%f %f %f", &vertex.x, &vertex.y, &vertex.z);
-			if (res != 3) return 0;
-
-			vertex.x = vertex.x * fScale;
-			vertex.y = vertex.y * fScale;
-			vertex.z = vertex.z * fScale;
-
-			if (vertex.x > fXmax) fXmax = vertex.x;
-			if (vertex.x < fXmin) fXmin = vertex.x;
-			if (vertex.y > fYmax) fYmax = vertex.y;
-			if (vertex.y < fYmin) fYmin = vertex.y;
-			if (vertex.z > fZmax) fZmax = vertex.z;
-			if (vertex.z < fZmin) fZmin = vertex.z;
-			temp_vertices.push_back(vertex);
-		}
-		else if (field.substr(0, 3) == "vt ")
-		{
-			Vec2 uv;
-			int nPos = (int)field.find(' ', 0);
-			std::string val = field.substr(nPos + 1);
-			int res = sscanf_s(val.c_str(), "%f %f", &uv.x, &uv.y);
-			if (res != 2) return 0;
-
-			uv.y = -uv.y;
-			temp_uvs.push_back(uv);
-		}
-		else if (field.substr(0, 3) == "vn ")
-		{
-			Vec3 normal;
-			int nPos = (int)field.find(' ', 0);
-			std::string val = field.substr(nPos + 1);
-			int res = sscanf_s(val.c_str(), "%f %f %f", &normal.x, &normal.y, &normal.z);
-			if (res != 3) return 0;
-
-			temp_normals.push_back(normal);
-		}
-		else if (field.substr(0, 2) == "f ")
-		{
-
-			unsigned int vertexIndex[4], uvIndex[4], normalIndex[4];
-			int nPos = (int)field.find(' ', 0);
-			std::string val = field.substr(nPos + 1);
-			int nCount = 0;
-
-			if (nMode == 0 || nMode == 1)
-			{
-				int res = sscanf_s(val.c_str(), "%u/%u/%u %u/%u/%u %u/%u/%u %u/%u/%u", &vertexIndex[0], &uvIndex[0], &normalIndex[0], &vertexIndex[1], &uvIndex[1], &normalIndex[1], &vertexIndex[2], &uvIndex[2], &normalIndex[2], &vertexIndex[3], &uvIndex[3], &normalIndex[3]);
-				if (res == 9 || res == 12)
-				{
-					nMode = 1;
-					nCount = res / 3;
-				}
-			}
-			if (nCount == 0 && (nMode == 0 || nMode == 2))
-			{
-				int res = sscanf_s(val.c_str(), "%u//%u %u//%u %u//%u %u//%u", &vertexIndex[0], &normalIndex[0], &vertexIndex[1], &normalIndex[1], &vertexIndex[2], &normalIndex[2], &vertexIndex[3], &normalIndex[3]);
-				if (res == 6 || res == 8)
-				{
-					nMode = 2;
-					nCount = res / 2;
-				}
-			}
-			if (nCount == 0 && (nMode == 0 || nMode == 3))
-			{
-				int res = sscanf_s(val.c_str(), "%u/%u %u/%u %u/%u %u/%u", &vertexIndex[0], &uvIndex[0], &vertexIndex[1], &uvIndex[1], &vertexIndex[2], &uvIndex[2], &vertexIndex[3], &uvIndex[3]);
-				if (res == 6 || res == 8)
-				{
-					nMode = 3;
-					nCount = res / 2;
-				}
-			}
-			if (nCount == 0)
-			{
-				return 0;
-			}
-
-			static const int triangles[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } };
-			for (int t = 0; t < nCount - 2; t++)
-			{
-				for (int k = 0; k < 3; k++)
-				{
-					int i = triangles[t][k];
-					vertexIndices.push_back(vertexIndex[i] - 1);
-					if (nMode != 2)
-					{
-						uvIndices.push_back(uvIndex[i] - 1);
-					}
-					if (nMode != 3)
-					{
-						normalIndices.push_back(normalIndex[i] - 1);
-					}
-				}
-			}
-		}
-	
-	}
-
-	pMax->x = fXmax;
-	pMax->y = fYmax;
-	pMax->z = fZmax;
-	pMin->x = fXmin;
-	pMin->y = fYmin;
-	pMin->z = fZmin;
-
-	return nMode;
-}
-
-bool CMDKScene::ExtractObjModel(std::vector<unsigned int>& vertexIndices, std::vector<unsigned int>& uvIndices, std::vector<unsigned int>& normalIndices, std::vector<Vec3>& temp_vertices, std::vector<Vec2>& temp_uvs, std::vector<Vec3>& temp_normals, std::vector<Vec3>& out_vertices, std::vector<Vec2>& out_uvs, std::vector<Vec3>& out_normals)
-{
-	if (vertexIndices.size() == 0)
-		return false;
-
-	if (uvIndices.size() == 0)
-	{
-		for (unsigned int i = 0; i < vertexIndices.size(); i++) {
-
-			// Get the indices of its attributes
-			unsigned int vertexIndex = vertexIndices[i];
-			unsigned int normalIndex = normalIndices[i];
-
-			// Get the attributes thanks to the index
-			Vec3 vertex = temp_vertices[vertexIndex];
-			Vec2 uv = Vec2(0, 0);
-			Vec3 normal = temp_normals[normalIndex];
-			normal.normalize();
-			// Put the attributes in buffers
-			out_vertices.push_back(vertex);
-			out_uvs.push_back(uv);
-			out_normals.push_back(normal);
-		}
-	}
-	else if (normalIndices.size() == 0)
-	{
-		for (unsigned int i = 0; i < vertexIndices.size(); i++) {
-
-			// Get the indices of its attributes
-			unsigned int vertexIndex = vertexIndices[i];
-			unsigned int uvIndex = uvIndices[i];
-
-			// Get the attributes thanks to the index
-			Vec3 vertex = temp_vertices[vertexIndex];
-			Vec2 uv = temp_uvs[uvIndex];
-			Vec3 normal = Vec3(0, 0, 0);
-
-			// Put the attributes in buffers
-			out_vertices.push_back(vertex);
-			out_uvs.push_back(uv);
-			out_normals.push_back(normal);
-		}
-	}
-	else
-	{
-		for (unsigned int i = 0; i < vertexIndices.size(); i++) {
-
-			// Get the indices of its attributes
-			unsigned int vertexIndex = vertexIndices[i];
-			unsigned int uvIndex = uvIndices[i];
-			unsigned int normalIndex = normalIndices[i];
-
-			// Get the attributes thanks to the index
-			Vec3 vertex = temp_vertices[vertexIndex];
-			Vec2 uv = temp_uvs[uvIndex];
-			Vec3 normal = temp_normals[normalIndex];
-
-			// Put the attributes in buffers
-			out_vertices.push_back(vertex);
-			out_uvs.push_back(uv);
-			out_normals.push_back(normal);
-		}
-	}
-
-	return true;
-}
-
-bool CMDKScene::ReIndexObjModel(std::vector<Vec3>& in_vertices,
-	std::vector<Vec2>& in_uvs,
-	std::vector<Vec3>& in_normals,
-	std::vector<unsigned short>& out_indices,
-	std::vector<float>& out_vertices)
-{
-	std::map<PackedVertex, unsigned int> VertexToOutIndex;
-
-	// For each input vertex
-	for (unsigned int i = 0; i < in_vertices.size(); i++) {
-
-		PackedVertex packed = { in_vertices[i], in_uvs[i], in_normals[i] };
-
-		// Try to find a similar vertex in out_XXXX
-		unsigned int index;
-		bool found = getSimilarVertexIndex_fast(packed, VertexToOutIndex, index);
-
-		if (found) { // A similar vertex is already in the VBO, use it instead !
-			out_indices.push_back((unsigned short)index);
-		}
-		else { // If not, it needs to be added in the output data.
-
-			out_vertices.push_back(in_vertices[i].x);
-			out_vertices.push_back(in_vertices[i].y);
-			out_vertices.push_back(in_vertices[i].z);
-			out_vertices.push_back(in_normals[i].x);
-			out_vertices.push_back(in_normals[i].y);
-			out_vertices.push_back(in_normals[i].z);
-			out_vertices.push_back(in_uvs[i].x);
-			out_vertices.push_back(in_uvs[i].y);
-
-			unsigned int newindex = (unsigned int)out_vertices.size() / 8 - 1;
-			out_indices.push_back((unsigned short)newindex);
-			VertexToOutIndex[packed] = newindex;
-		}
-	}
-
-	return true;
-}
-
-bool CMDKScene::getSimilarVertexIndex_fast(PackedVertex& packed, std::map<PackedVertex, unsigned int>& VertexToOutIndex, unsigned int& result)
-{
-	std::map<PackedVertex, unsigned int>::iterator it = VertexToOutIndex.find(packed);
-	if (it == VertexToOutIndex.end()) {
-		return false;
-	}
-	else {
-		result = it->second;
-		return true;
-	}
 }
 
 // カリング (cull.comp) と深度ピラミッド作成 (depthreduce.comp) のパイプラインを作る

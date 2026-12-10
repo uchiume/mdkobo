@@ -3,49 +3,10 @@
 
 #include <vulkan/vulkan.h>
 #include <glm/glm.hpp>
-#include <cmath>
 #include <cstring>
+#include <string>
 #include <vector>
 #include <map>
-
-struct Vec2
-{
-	float x, y;
-
-	Vec2() : x(0.0f), y(0.0f) {}
-	Vec2(float fx, float fy) : x(fx), y(fy) {}
-};
-
-struct Vec3
-{
-	float x, y, z;
-
-	Vec3() : x(0.0f), y(0.0f), z(0.0f) {}
-	Vec3(float fx, float fy, float fz) : x(fx), y(fy), z(fz) {}
-
-	void normalize()
-	{
-		float len = sqrtf(x * x + y * y + z * z);
-		if (len > 0.0f)
-		{
-			x /= len;
-			y /= len;
-			z /= len;
-		}
-	}
-};
-
-struct PackedVertex
-{
-	Vec3 position;
-	Vec2 uv;
-	Vec3 normal;
-
-	bool operator<(const PackedVertex& that) const
-	{
-		return memcmp((void*)this, (void*)&that, sizeof(PackedVertex)) > 0;
-	}
-};
 
 // CMDKVulkan が作成した Vulkan のオブジェクトと、デバイスで使える機能
 struct MDKVulkanContext
@@ -58,12 +19,13 @@ struct MDKVulkanContext
 	bool bMultiDrawIndirect;			// 1 回の vkCmdDrawIndexedIndirect で複数の描画ができる
 	uint32_t nMaxDrawIndirectCount;		// 1 回の vkCmdDrawIndexedIndirect で描ける数
 	bool bSamplerMinMax;				// MAX リダクションのサンプラーが使える (オクルージョンカリングに必要)
+	bool bTextureCompressionBC;			// BC1 - BC3 (DDS の DXT1, DXT3, DXT5) のテクスチャが使える
 };
 
 // 表示するモデルの種類。SetModelVisible で表示を切り替える
 enum MDKModelType
 {
-	MDK_MODEL_RESOURCE = 0,		// リソースの立方体 (cube.txt + Cube.tga)
+	MDK_MODEL_RESOURCE = 0,		// リソースの立方体 (mdkgltf.dll のリソースの Cube.gltf)
 	MDK_MODEL_GLTF,				// コマンドラインで指定した glTF
 	MDK_MODEL_COUNT
 };
@@ -142,7 +104,8 @@ public:
 	CMDKScene();
 	virtual ~CMDKScene();
 
-	bool LoadglTF(const TCHAR* pszName);
+	// 表示する glTF ファイル (Init で読む)。空ならリソースの立方体だけを表示する
+	void SetglTFFile(const TCHAR* pszName);
 	bool Init(const MDKVulkanContext& context, int nWidth, int nHeight);
 	void Term();
 	void SetViewProjection(const glm::mat4& View, const glm::mat4& Projection);
@@ -190,7 +153,7 @@ private:
 	VkSampler m_sampler;
 	std::vector<MDKTexture> m_textures;		// 0 番は白 1x1 (テクスチャのないマテリアル用)
 	MDKModel m_models[MDK_MODEL_COUNT];
-	bool m_bglTFLoaded;
+	std::basic_string<TCHAR> m_glTFFile;
 	glm::mat4 m_View;
 	glm::mat4 m_Projection;
 
@@ -238,9 +201,7 @@ private:
 	uint32_t m_nPyramidHeight;
 	uint32_t m_nPyramidLevels;
 
-	bool CreateTexture(const unsigned char* pPixels, uint32_t nWidth, uint32_t nHeight, uint32_t* pnTexture);
-	bool LoadTexture(int nResID, uint32_t* pnTexture);
-	bool LoadResourceModel(int nObjResID, int nTgaResID, MDKModel* pModel);
+	bool CreateTexture(VkFormat format, uint32_t nWidth, uint32_t nHeight, uint32_t nMipCount, const void* pData, VkDeviceSize nDataSize, uint32_t* pnTexture);
 	bool LoadglTFModel(MDKModel* pModel);
 	bool BuildGPUScene();
 	bool CreateComputePipelines();
@@ -249,22 +210,17 @@ private:
 	void DestroyDepthPyramid();
 	void DestroyBuffer(MDKBuffer* pBuffer);
 	static glm::vec4 ComputeSphere(const glm::vec3& vMin, const glm::vec3& vMax, const glm::mat4& Model);
-	bool LoadShader(HINSTANCE hInst, int nResID, char** ppBuf);
 	bool LoadBinary(HINSTANCE hInst, int nResID, char** ppBuf, unsigned int* pnSize);
 	VkShaderModule CreateShaderModule(int nResID);
 	bool CreatePipeline(int nVertResID, int nFragResID);
-	bool CreateDescriptorPool();
+	bool CreateDescriptorSetLayout();
+	bool CreateDescriptorPool(uint32_t nSets);
 	bool AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescriptorSet);
 	bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, const void* pData, VkBuffer* pBuffer, VkDeviceMemory* pMemory);
 	bool CreateDeviceLocalBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* pData, VkBuffer* pBuffer, VkDeviceMemory* pMemory);
 	uint32_t FindMemoryType(uint32_t nTypeBits, VkMemoryPropertyFlags properties);
 	VkCommandBuffer BeginOneTimeCommands();
 	void EndOneTimeCommands(VkCommandBuffer commandBuffer);
-	unsigned int LoadTGAFromBuffer(char* buff, unsigned int nSize, unsigned char** ppbuf, unsigned short* psWidth, unsigned short* psHeight);
-	int LoadObjFromBuffer(float fScale, char* buff, std::vector<unsigned int>& vertexIndices, std::vector<unsigned int>& uvIndices, std::vector<unsigned int>& normalIndices, std::vector<Vec3>& temp_vertices, std::vector<Vec2>& temp_uvs, std::vector<Vec3>& temp_normals, Vec3* pMax, Vec3* pMin);
-	bool ExtractObjModel(std::vector<unsigned int>& vertexIndices, std::vector<unsigned int>& uvIndices, std::vector<unsigned int>& normalIndices, std::vector<Vec3>& temp_vertices, std::vector<Vec2>& temp_uvs, std::vector<Vec3>& temp_normals, std::vector<Vec3>& out_vertices, std::vector<Vec2>& out_uvs, std::vector<Vec3>& out_normals);
-	bool ReIndexObjModel(std::vector<Vec3>& in_vertices, std::vector<Vec2>& in_uvs, std::vector<Vec3>& in_normals, std::vector<unsigned short>& out_indices, std::vector<float>& out_vertices);
-	bool getSimilarVertexIndex_fast(PackedVertex& packed, std::map<PackedVertex, unsigned int>& VertexToOutIndex, unsigned int& result);
 };
 
 #endif //MDKSCENE_H

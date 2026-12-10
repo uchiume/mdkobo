@@ -169,10 +169,6 @@
     <ClCompile Include="mdkvulkan.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="res\cube.txt" />
-    <None Include="res\Cube.tga" />
-  </ItemGroup>
-  <ItemGroup>
     <CustomBuild Include="res\cull.comp">
       <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
       <Message>Compiling shader %(Filename)%(Extension)</Message>

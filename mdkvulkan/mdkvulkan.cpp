@@ -26,6 +26,7 @@ struct MDKVulkanState
 	bool m_bMultiDrawIndirect = false;
 	uint32_t m_nMaxDrawIndirectCount = 1;
 	bool m_bSamplerMinMax = false;
+	bool m_bTextureCompressionBC = false;				// DDS (DXT1, DXT3, DXT5) のテクスチャを圧縮したまま使える
 	VkCommandPool m_commandPool = VK_NULL_HANDLE;
 	VkCommandBuffer m_commandBuffer = VK_NULL_HANDLE;
 	VkSemaphore m_imageAvailable = VK_NULL_HANDLE;
@@ -173,6 +174,9 @@ bool CMDKVulkan::InitVulkan()
 	VkPhysicalDeviceFeatures enabledFeatures = {};
 	enabledFeatures.drawIndirectFirstInstance = VK_TRUE;
 	enabledFeatures.multiDrawIndirect = supported.multiDrawIndirect;
+	// DDS のテクスチャ (BC1 - BC3) は使えるときだけ有効にする。使えなければ DDS のテクスチャは白になる
+	enabledFeatures.textureCompressionBC = supported.textureCompressionBC;
+	m_p->m_bTextureCompressionBC = supported.textureCompressionBC == VK_TRUE;
 	m_p->m_bMultiDrawIndirect = supported.multiDrawIndirect == VK_TRUE;
 	VkPhysicalDeviceProperties deviceProperties;
 	vkGetPhysicalDeviceProperties(m_p->m_physicalDevice, &deviceProperties);
@@ -347,12 +351,9 @@ bool CMDKVulkan::InitVulkan()
 		return false;
 	}
 	MDKVulkanContext context = { m_p->m_physicalDevice, m_p->m_device, m_p->m_queue, m_p->m_commandPool, m_p->m_renderPass,
-		m_p->m_bMultiDrawIndirect, m_p->m_nMaxDrawIndirectCount, m_p->m_bSamplerMinMax };
+		m_p->m_bMultiDrawIndirect, m_p->m_nMaxDrawIndirectCount, m_p->m_bSamplerMinMax, m_p->m_bTextureCompressionBC };
 	m_p->m_pScene = new CMDKScene();
-	if (m_p->m_szFile[0] != _T('\0'))
-	{
-		m_p->m_pScene->LoadglTF(m_p->m_szFile);
-	}
+	m_p->m_pScene->SetglTFFile(m_p->m_szFile);
 	if (!m_p->m_pScene->Init(context, (int)m_p->m_extent.width, (int)m_p->m_extent.height)
 		|| !m_p->m_pScene->SetDepthTarget(m_p->m_depthImage, m_p->m_depthImageView, m_p->m_extent))
 	{

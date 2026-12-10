@@ -43,14 +43,6 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <None Include="res\cube.txt">
-      <Filter>リソース ファイル</Filter>
-    </None>
-    <None Include="res\Cube.tga">
-      <Filter>リソース ファイル</Filter>
-    </None>
-  </ItemGroup>
-  <ItemGroup>
     <CustomBuild Include="res\cull.comp">
       <Filter>リソース ファイル</Filter>
     </CustomBuild>

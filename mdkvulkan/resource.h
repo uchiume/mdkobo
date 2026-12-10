@@ -3,8 +3,6 @@
 //
 #define IDR_SCENE_VSHADER               102
 #define IDR_SCENE_FSHADER               103
-#define IDR_CUBE_OBJ                    104
-#define IDR_CUBE_TGA                    105
 #define IDR_CULL_CSHADER                106
 #define IDR_DEPTHREDUCE_CSHADER         107
 

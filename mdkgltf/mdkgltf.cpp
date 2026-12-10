@@ -34,6 +34,9 @@ namespace fs = std::experimental::filesystem;
 #include <vector>
 
 #include "mdkgltf.h"
+#include "lodepng.h"
+
+extern HMODULE g_hModule;   // mdkgltf.dll (LoadglTFResource で読むリソースはこの DLL にある)
 
 using namespace Microsoft::glTF;
 
@@ -74,6 +77,40 @@ public:
 
 private:
     fs::path m_pathBase;
+};
+
+// DLL のリソースから読む。種類は "GLTF"、名前は glTF のファイル名や uri (大文字と小文字は区別しない)
+class ResourceStreamReader : public IStreamReader
+{
+public:
+    ResourceStreamReader(HMODULE hModule) : m_hModule(hModule)
+    {
+    }
+
+    std::shared_ptr<std::istream> GetInputStream(const std::string& filename) const override
+    {
+        std::wstring name;
+        int nLength = ::MultiByteToWideChar(CP_UTF8, 0, filename.c_str(), (int)filename.size(), NULL, 0);
+        if (nLength > 0)
+        {
+            name.resize(nLength);
+            ::MultiByteToWideChar(CP_UTF8, 0, filename.c_str(), (int)filename.size(), &name[0], nLength);
+        }
+
+        HRSRC hRes = name.empty() ? NULL : ::FindResourceW(m_hModule, name.c_str(), L"GLTF");
+        HGLOBAL hMem = (hRes != NULL) ? ::LoadResource(m_hModule, hRes) : NULL;
+        const char* pMem = (hMem != NULL) ? (const char*)::LockResource(hMem) : NULL;
+        if (pMem == NULL)
+        {
+            throw std::runtime_error("Unable to find the resource for uri: " + filename);
+        }
+
+        DWORD dwSize = ::SizeofResource(m_hModule, hRes);
+        return std::make_shared<std::istringstream>(std::string(pMem, dwSize), std::ios_base::in | std::ios_base::binary);
+    }
+
+private:
+    HMODULE m_hModule;
 };
 
 // 読み込んだ glTF のデータ。ポインタを返すので、読み込み後は配列のサイズを変えないこと
@@ -124,6 +161,17 @@ struct CMDKglTF::MDKglTFData
 
     std::vector<Node> nodes;
     std::vector<int> rootNodes;                 // シーンのルートノード
+
+    struct Image
+    {
+        std::string name;
+        std::string uri;
+        std::vector<unsigned char> pixels;      // ミップマップのレベル 0, 1, ... (読めなかったら空)
+        MDKglTFImage view;                      // 呼び出し側に返す形
+    };
+
+    std::vector<MDKglTFTexture> textures;
+    std::vector<Image> images;
 };
 
 namespace
@@ -236,6 +284,128 @@ namespace
         m[15] = 1.0f;
     }
 
+    // 画像を読んだ結果
+    struct DecodedImage
+    {
+        MDKglTFImageFormat format = MDKGLTF_IMAGE_NONE;
+        unsigned int nWidth = 0;
+        unsigned int nHeight = 0;
+        unsigned int nMipCount = 0;
+        std::vector<unsigned char> pixels;
+    };
+
+    // PNG を RGBA (1 画素 4 バイト) にする (LodePNG)
+    bool DecodePNG(const std::vector<uint8_t>& src, DecodedImage& dst)
+    {
+        unsigned int nWidth = 0, nHeight = 0;
+        if (lodepng::decode(dst.pixels, nWidth, nHeight, src.data(), src.size(), LCT_RGBA, 8) != 0 || nWidth == 0 || nHeight == 0)
+        {
+            dst.pixels.clear();
+            return false;
+        }
+        dst.format = MDKGLTF_IMAGE_RGBA8;
+        dst.nWidth = nWidth;
+        dst.nHeight = nHeight;
+        dst.nMipCount = 1;
+        return true;
+    }
+
+    // DDS (DXT1, DXT3, DXT5) の圧縮されたブロックとミップマップをそのまま取り出す。
+    // http://www.opengl-tutorial.org/beginners-tutorials/tutorial-5-a-textured-cube/ の loadDDS と同じ読み方。
+    // DDS は上の行から並んでいて glTF の UV (V = 0 が上) と同じ向きなので、V を反転しなくてよい
+    bool DecodeDDS(const std::vector<uint8_t>& src, DecodedImage& dst)
+    {
+        const size_t HEADER_SIZE = 4 + 124;     // "DDS " + DDS_HEADER
+        if (src.size() < HEADER_SIZE || memcmp(src.data(), "DDS ", 4) != 0)
+        {
+            return false;
+        }
+        const unsigned char* header = src.data() + 4;
+        auto read32 = [header](size_t offset) { uint32_t value; memcpy(&value, header + offset, sizeof(value)); return value; };
+        unsigned int nHeight = read32(8);
+        unsigned int nWidth = read32(12);
+        unsigned int nMipMapCount = read32(24);
+        uint32_t fourCC = read32(80);
+
+        const uint32_t FOURCC_DXT1 = 0x31545844;    // "DXT1" in ASCII
+        const uint32_t FOURCC_DXT3 = 0x33545844;    // "DXT3"
+        const uint32_t FOURCC_DXT5 = 0x35545844;    // "DXT5"
+        unsigned int nBlockSize = 16;
+        switch (fourCC)
+        {
+        case FOURCC_DXT1:
+            dst.format = MDKGLTF_IMAGE_BC1;
+            nBlockSize = 8;
+            break;
+        case FOURCC_DXT3:
+            dst.format = MDKGLTF_IMAGE_BC2;
+            break;
+        case FOURCC_DXT5:
+            dst.format = MDKGLTF_IMAGE_BC3;
+            break;
+        default:
+            dst.format = MDKGLTF_IMAGE_NONE;
+            return false;
+        }
+        if (nWidth == 0 || nHeight == 0)
+        {
+            dst.format = MDKGLTF_IMAGE_NONE;
+            return false;
+        }
+
+        // ミップマップのレベルごとの大きさを足していく。ファイルに入っているレベルまでにする
+        if (nMipMapCount == 0)
+        {
+            nMipMapCount = 1;
+        }
+        size_t nAvailable = src.size() - HEADER_SIZE;
+        size_t nTotal = 0;
+        unsigned int nLevels = 0;
+        unsigned int w = nWidth, h = nHeight;
+        for (unsigned int level = 0; level < nMipMapCount; level++)
+        {
+            size_t nSize = (size_t)((w + 3) / 4) * ((h + 3) / 4) * nBlockSize;
+            if (nTotal + nSize > nAvailable)
+            {
+                break;
+            }
+            nTotal += nSize;
+            nLevels++;
+            if (w == 1 && h == 1)
+            {
+                break;
+            }
+            w = (std::max)(1u, w / 2);
+            h = (std::max)(1u, h / 2);
+        }
+        if (nLevels == 0)
+        {
+            dst.format = MDKGLTF_IMAGE_NONE;
+            return false;
+        }
+
+        dst.pixels.assign(src.begin() + HEADER_SIZE, src.begin() + HEADER_SIZE + nTotal);
+        dst.nWidth = nWidth;
+        dst.nHeight = nHeight;
+        dst.nMipCount = nLevels;
+        return true;
+    }
+
+    // 中身で形式を判断する (glTF の mimeType は image/png と image/jpeg だけなので、uri の拡張子や mimeType は見ない)
+    bool DecodeImage(const std::vector<uint8_t>& src, DecodedImage& dst)
+    {
+        static const unsigned char PNG_SIGNATURE[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+        if (src.size() >= 8 && memcmp(src.data(), PNG_SIGNATURE, 8) == 0)
+        {
+            return DecodePNG(src, dst);
+        }
+        if (src.size() >= 4 && memcmp(src.data(), "DDS ", 4) == 0)
+        {
+            return DecodeDDS(src, dst);
+        }
+        return false;   // JPEG などは読まない
+    }
+
     MDKglTFAlphaMode ConvertAlphaMode(AlphaMode alphaMode)
     {
         switch (alphaMode)
@@ -291,7 +461,8 @@ bool CMDKglTF::LoadglTF(const TCHAR* pszName)
             throw std::runtime_error("Command line argument path has no filename extension");
         }
 
-        return LoadModel(path);
+        // Pass the absolute path, without the filename, to the stream reader
+        return LoadModel(std::make_unique<StreamReader>(path.parent_path()), path.filename());
 
     } catch (const std::runtime_error&) {
 
@@ -301,12 +472,26 @@ bool CMDKglTF::LoadglTF(const TCHAR* pszName)
     return true;
 }
 
-bool CMDKglTF::LoadModel(const fs::path& path)
+bool CMDKglTF::LoadglTFResource(const TCHAR* pszName)
 {
-    // Pass the absolute path, without the filename, to the stream reader
-    auto streamReader = std::make_unique<StreamReader>(path.parent_path());
+    try
+    {
+        fs::path path = pszName;
+        if (!path.has_extension())
+        {
+            return false;
+        }
+        return LoadModel(std::make_unique<ResourceStreamReader>(g_hModule), path);
 
-    fs::path pathFile = path.filename();
+    } catch (const std::runtime_error&) {
+
+        return false;
+    }
+}
+
+// pathFile は streamReader に渡すファイル名 (.gltf か .glb)
+bool CMDKglTF::LoadModel(std::unique_ptr<IStreamReader> streamReader, const fs::path& pathFile)
+{
     fs::path pathFileExt = pathFile.extension();
 
     std::string manifest;
@@ -700,8 +885,59 @@ bool CMDKglTF::LoadModel(const fs::path& path)
             }
         }
 
-    } catch (const GLTFException&) {
-        delete pData;
+        // テクスチャとサンプラー
+        pData->textures.resize(document.textures.Size());
+        for (size_t i = 0; i < document.textures.Size(); i++)
+        {
+            const Texture& src = document.textures[i];
+            MDKglTFTexture& dst = pData->textures[i];
+            dst.nImage = GetIndexFromId(document.images, src.imageId);
+            dst.nMagFilter = -1;
+            dst.nMinFilter = -1;
+            dst.nWrapS = -1;
+            dst.nWrapT = -1;
+            if (!src.samplerId.empty() && document.samplers.Has(src.samplerId))
+            {
+                const Sampler& sampler = document.samplers.Get(src.samplerId);
+                dst.nMagFilter = sampler.magFilter.HasValue() ? (int)sampler.magFilter.Get() : -1;
+                dst.nMinFilter = sampler.minFilter.HasValue() ? (int)sampler.minFilter.Get() : -1;
+                dst.nWrapS = (int)sampler.wrapS;
+                dst.nWrapT = (int)sampler.wrapT;
+            }
+        }
+
+        // 画像 (uri のファイル、data URI、bufferView)。読めない画像があっても、ほかのデータは使えるので続ける
+        pData->images.resize(document.images.Size());
+        for (size_t i = 0; i < document.images.Size(); i++)
+        {
+            const Image& src = document.images[i];
+            MDKglTFData::Image& dst = pData->images[i];
+            dst.name = src.name;
+            dst.uri = (src.uri.compare(0, 5, "data:") == 0) ? std::string() : src.uri;
+
+            DecodedImage decoded;
+            try
+            {
+                std::vector<uint8_t> data = resourceReader->ReadBinaryData(document, src);
+                DecodeImage(data, decoded);
+            } catch (const std::exception&) {
+                decoded = DecodedImage();
+            }
+            dst.pixels.swap(decoded.pixels);
+
+            MDKglTFImage& view = dst.view;
+            view.pszName = dst.name.c_str();
+            view.pszUri = dst.uri.c_str();
+            view.format = dst.pixels.empty() ? MDKGLTF_IMAGE_NONE : decoded.format;
+            view.nWidth = decoded.nWidth;
+            view.nHeight = decoded.nHeight;
+            view.nMipCount = dst.pixels.empty() ? 0 : decoded.nMipCount;
+            view.nDataSize = (unsigned int)dst.pixels.size();
+            view.pData = dst.pixels.empty() ? NULL : dst.pixels.data();
+        }
+
+    } catch (const std::exception&) {
+        delete pData;   // GLTFException のほか、uri のファイルが開けないとき (std::runtime_error) も
         return false;
     }
 
@@ -790,5 +1026,37 @@ bool CMDKglTF::GetVertexData(int nIndex, MDKglTFVertexData* pVertexData) const
     }
 
     *pVertexData = m_pData->vertexData[nIndex].view;
+    return true;
+}
+
+int CMDKglTF::GetTextureCount() const
+{
+    return (m_pData != NULL) ? (int)m_pData->textures.size() : 0;
+}
+
+bool CMDKglTF::GetTexture(int nIndex, MDKglTFTexture* pTexture) const
+{
+    if (pTexture == NULL || nIndex < 0 || nIndex >= GetTextureCount())
+    {
+        return false;
+    }
+
+    *pTexture = m_pData->textures[nIndex];
+    return true;
+}
+
+int CMDKglTF::GetImageCount() const
+{
+    return (m_pData != NULL) ? (int)m_pData->images.size() : 0;
+}
+
+bool CMDKglTF::GetImage(int nIndex, MDKglTFImage* pImage) const
+{
+    if (pImage == NULL || nIndex < 0 || nIndex >= GetImageCount())
+    {
+        return false;
+    }
+
+    *pImage = m_pData->images[nIndex].view;
     return true;
 }

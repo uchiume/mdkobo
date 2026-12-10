@@ -19,6 +19,10 @@ namespace fs = std::experimental::filesystem;
 #endif
 #endif
 
+#include <memory>
+
+namespace Microsoft { namespace glTF { class IStreamReader; } }
+
 // mdkobo は glTF SDK をリンクしないので、DLL の境界では glTF SDK や STL の型を使わない。
 // 文字列や配列のポインタは CMDKglTF が持っているデータを指す。次に LoadglTF を呼ぶまで有効。
 
@@ -85,6 +89,39 @@ struct MDKglTFPrimitive
 	int nMaterial;						// materials のインデックス (なければ -1)
 };
 
+// 画像の形式。pData にミップマップのレベル 0, 1, ... の順に詰めて入れてある
+enum MDKglTFImageFormat
+{
+	MDKGLTF_IMAGE_NONE = 0,				// 読めなかった (対応していない形式など)
+	MDKGLTF_IMAGE_RGBA8,				// PNG : 1 画素 4 バイト (RGBA)
+	MDKGLTF_IMAGE_BC1,					// DDS (DXT1) : 4x4 画素のブロックごとに 8 バイト
+	MDKGLTF_IMAGE_BC2,					// DDS (DXT3) : 4x4 画素のブロックごとに 16 バイト
+	MDKGLTF_IMAGE_BC3					// DDS (DXT5) : 4x4 画素のブロックごとに 16 バイト
+};
+
+// glTF の image。画素は上の行から順に並んでいる (glTF の UV と同じく、V = 0 が上)
+struct MDKglTFImage
+{
+	const char* pszName;				// UTF-8 (名前がなければ "")
+	const char* pszUri;					// UTF-8 (bufferView の画像なら "")
+	MDKglTFImageFormat format;
+	unsigned int nWidth;				// レベル 0 の大きさ
+	unsigned int nHeight;
+	unsigned int nMipCount;				// ミップマップのレベルの数 (1 以上。読めなかったら 0)
+	unsigned int nDataSize;
+	const unsigned char* pData;			// (読めなかったら NULL)
+};
+
+// glTF の texture と、その sampler。フィルタとラップは glTF の値 (9728 = NEAREST, 10497 = REPEAT など)。指定がなければ -1
+struct MDKglTFTexture
+{
+	int nImage;							// images のインデックス (なければ -1)
+	int nMagFilter;
+	int nMinFilter;
+	int nWrapS;
+	int nWrapT;
+};
+
 // glTF の mesh
 struct MDKglTFMesh
 {
@@ -126,6 +163,9 @@ class MDKGLTF_API CMDKglTF {
 public:
 	static CMDKglTF* GetInstance();
 	bool LoadglTF(const TCHAR* pszName);
+	// mdkgltf.dll のリソース (種類 "GLTF"、名前はファイル名) から読む。
+	// glTF の中の uri (.bin や画像) も同じ種類のリソースから、uri を名前として探す
+	bool LoadglTFResource(const TCHAR* pszName);
 
 	int GetMaterialCount() const;
 	bool GetMaterial(int nIndex, MDKglTFMaterial* pMaterial) const;
@@ -137,11 +177,15 @@ public:
 	int GetRootNode(int nIndex) const;	// ルートノードのノードインデックス (範囲外なら -1)
 	int GetVertexDataCount() const;
 	bool GetVertexData(int nIndex, MDKglTFVertexData* pVertexData) const;
+	int GetTextureCount() const;
+	bool GetTexture(int nIndex, MDKglTFTexture* pTexture) const;
+	int GetImageCount() const;
+	bool GetImage(int nIndex, MDKglTFImage* pImage) const;
 
 private:
 	CMDKglTF();
 	virtual ~CMDKglTF();
-	bool LoadModel(const std::filesystem::path& path);
+	bool LoadModel(std::unique_ptr<Microsoft::glTF::IStreamReader> streamReader, const std::filesystem::path& pathFile);
 
 	struct MDKglTFData;		// 読み込んだデータ (中身は mdkgltf.cpp)
 	MDKglTFData* m_pData;

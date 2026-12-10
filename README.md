@@ -2,21 +2,21 @@
 
 A small Windows viewer that renders 3D models with Win32 and Vulkan.
 
-It shows a textured cube (OBJ format) that is embedded in the executable as a resource. If you pass a glTF file on the command line, it also shows that model in the same scene. A mode argument hides the built-in cube so that only the glTF model is shown.
+It shows a textured cube (glTF format) that is embedded in `mdkgltf.dll` as a resource. If you pass a glTF file on the command line, it also shows that model in the same scene. A mode argument hides the built-in cube so that only the glTF model is shown.
 
 ## Features
 
 - Plain Win32 API and Vulkan 1.1 (no framework)
 - Built-in cube model
-  - The model (OBJ), texture (TGA), and shaders are embedded in the executable as resources
-  - Loads OBJ models, merges duplicate vertices, and draws them with an index buffer (triangle and quad faces; quads are split into two triangles)
-  - Loads TGA textures (32-bit, uncompressed or RLE-compressed)
+  - The model (`Cube.gltf`, `Cube.bin`) and its texture (`Cube.png`; `Cube.dds` is also embedded) are resources of `mdkgltf.dll`, and are loaded with the same glTF loader as files (`CMDKglTF::LoadglTFResource`)
+  - The shaders are resources of `mdkvulkan.dll`
 - glTF 2.0 models (`.gltf` and `.glb`), loaded by the `mdkgltf` DLL with the [Microsoft glTF SDK](https://github.com/microsoft/glTF-SDK)
   - Reads meshes (positions, normals, `TEXCOORD_0`, indices), materials, and the node hierarchy
   - Reads node-level `MSFT_lod` (the `ids` of the lower LOD nodes and the `MSFT_screencoverage` values in `extras`)
   - Triangle strips and fans are converted to triangle lists
   - Vertex data and indices shared by several primitives are read once and uploaded to the GPU once
-  - Each node is drawn with its world matrix, and each primitive with its material's base color
+  - Each node is drawn with its world matrix, and each primitive with its material's base color and base color texture
+  - Texture images: PNG (decoded to RGBA with [LodePNG](https://github.com/lvandeve/lodepng)) and DDS (DXT1, DXT3, DXT5, uploaded compressed as BC1, BC2, BC3 with the mipmaps in the file, read in the same way as `loadDDS` in the [opengl-tutorial](https://www.opengl-tutorial.org/beginners-tutorials/tutorial-5-a-textured-cube/)). The format is detected from the image data, so a DDS file can be referenced from `uri`
 - GPU-driven rendering
   - The vertices and indices of all models are stored in one vertex buffer and one index buffer in device-local memory
   - Per-object data (model matrix, base color, bounding sphere, draw command) is stored in a storage buffer
@@ -42,6 +42,7 @@ It shows a textured cube (OBJ format) that is embedded in the executable as a re
 | `drawIndirectFirstInstance` | Yes | The start of each indirect draw's instance list is passed as `firstInstance`. The program stops with an error if it is not supported |
 | `multiDrawIndirect` | No | Without it, the indirect draws are issued one at a time |
 | `VK_EXT_sampler_filter_minmax` (for `D32_SFLOAT` and `R32_SFLOAT`) | No | Needed to build the depth pyramid. Without it, occlusion culling is not available (`Occlusion N/A` in the title bar) |
+| `textureCompressionBC` | No | Needed for DDS textures. Without it, DDS textures are drawn white |
 
 ## Build prerequisites
 
@@ -50,12 +51,13 @@ It shows a textured cube (OBJ format) that is embedded in the executable as a re
 | Visual Studio 2022 | "Desktop development with C++" workload (toolset v143) |
 | [Vulkan SDK](https://vulkan.lunarg.com/) (1.4.357.0 tested) | Found through the `VULKAN_SDK` environment variable, which the SDK installer sets |
 | [GLM](https://github.com/g-truc/glm) | Placed in `thirdparty\glm` next to this repository (see below) |
+| [LodePNG](https://github.com/lvandeve/lodepng) | Placed in `thirdparty\lodepng` next to this repository (see below). `lodepng.cpp` is compiled into `mdkgltf` |
 | [Microsoft glTF SDK](https://github.com/microsoft/glTF-SDK) | Placed in `glTF-SDK` next to this repository and built for x64 Debug and Release (see below) |
 | [CMake](https://cmake.org/) | Needed to build the glTF SDK |
 
 ### Directory layout
 
-GLM and the glTF SDK are not included in this repository. Put them next to the repository folder:
+GLM, LodePNG, and the glTF SDK are not included in this repository. Put them next to the repository folder:
 
 ```
 any-folder\
@@ -68,8 +70,10 @@ any-folder\
 │   ├─ GLTFSDK\Inc\
 │   └─ Build\GLTFSDK\Debug\GLTFSDK.lib, Release\GLTFSDK.lib
 └─ thirdparty\
-    └─ glm\
-        └─ glm\glm.hpp
+    ├─ glm\
+    │   └─ glm\glm.hpp
+    └─ lodepng\
+        └─ lodepng.cpp, lodepng.h
 ```
 
 ### Building the glTF SDK
@@ -112,8 +116,8 @@ The output is written to `x64\Debug\` or `x64\Release\`:
 | File | Contents |
 | --- | --- |
 | `mdkobo.exe` | The viewer |
-| `mdkvulkan.dll` | Vulkan renderer (with the shaders and the cube as resources). Keep it in the same folder as `mdkobo.exe` |
-| `mdkgltf.dll` | glTF loader. Keep it in the same folder as `mdkobo.exe` |
+| `mdkvulkan.dll` | Vulkan renderer (with the shaders as resources). Keep it in the same folder as `mdkobo.exe` |
+| `mdkgltf.dll` | glTF loader (with the built-in cube as resources). Keep it in the same folder as `mdkobo.exe` |
 
 > The x86 (Win32) configurations are not supported.
 
@@ -248,23 +252,24 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls (camera), frame rate measurement, and the title bar display. It draws through `CMDKVulkan` and does not use Vulkan itself |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information) |
 | `mdkvulkan\mdkvulkan.cpp` / `.h` | `CMDKVulkan` (DLL): Vulkan device, swapchain (with vertical sync switching), the early and late render passes, and frame recording. The header has no Vulkan types, so that `mdkobo` does not need the Vulkan SDK |
-| `mdkvulkan\mdkscene.cpp` / `.h` | `CMDKScene`: loading the cube and the glTF model into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid, and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
-| `mdkvulkan\mdkvulkan.rc` / `resource.h` | Resources of the DLL (model, texture, shaders) |
+| `mdkvulkan\mdkscene.cpp` / `.h` | `CMDKScene`: loading the built-in cube and the glTF model (both through `CMDKglTF`) into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid, and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
+| `mdkvulkan\mdkvulkan.rc` / `resource.h` | Resources of the DLL (shaders) |
 | `mdkvulkan\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time) |
 | `mdkvulkan\res\cull.comp` | Compute shader for the early and late culling passes (LOD selection, frustum culling, and occlusion culling). It counts the instances of the indirect draw commands and writes the instance lists |
 | `mdkvulkan\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
-| `mdkvulkan\res\cube.txt` | Cube model (OBJ format, with a `.txt` extension) |
-| `mdkvulkan\res\Cube.tga` | Cube texture |
-| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF with the glTF SDK and returns materials, meshes, shared vertex data and indices, and nodes (with `MSFT_lod`) as plain structures, so that `mdkobo` does not need to link the glTF SDK |
+| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF from a file or from the DLL's resources with the glTF SDK and returns materials, meshes, shared vertex data and indices, nodes (with `MSFT_lod`), textures, and decoded images (PNG and DDS) as plain structures, so that `mdkobo` does not need to link the glTF SDK |
+| `mdkgltf\mdkgltf.rc` | Resources of the DLL (the built-in cube). The resource type is `GLTF` and the name is the file name, so that the `uri`s in `Cube.gltf` find the other files |
+| `mdkgltf\res\Cube.gltf` / `Cube.bin` | Built-in cube model |
+| `mdkgltf\res\Cube.png` / `Cube.dds` | Built-in cube texture (`Cube.gltf` uses `Cube.png`) |
 
 ## Known limitations
 
-- glTF textures are not used yet. Materials use only the base color factor (metallic, roughness, emissive, and alpha are ignored).
+- Materials use only the base color factor and the base color texture (with `TEXCOORD_0`). Metallic, roughness, normal, occlusion, and emissive maps and alpha are ignored.
+- All textures use the same sampler (linear, repeat); the glTF `samplers` are not used. JPEG images and the `MSFT_texture_dds` extension are not supported (a DDS file can be referenced directly from `uri`).
 - glTF primitives without normals are drawn with ambient light only.
 - glTF points and lines are not drawn. Animations, skins, morph targets, and cameras are not supported.
 - Models can be shown or hidden only at startup (with the mode argument). There is no key or menu to switch them while running.
-- Texture mipmaps are not generated.
-- The built-in OBJ loader uses 16-bit indices, so OBJ models with more than 65,536 unique vertices are not displayed correctly.
+- Texture mipmaps are not generated (DDS textures use the mipmaps in the file).
 - The initial camera position and the light are fixed in the code.
 - `MSFT_lod` on materials is not supported. `MSFT_lod` on a node inside an LOD level (nested LODs) is ignored, and that node is drawn with its LOD 0.
 - LOD levels switch at the exact screen coverage values, without hysteresis, so an object near a threshold may switch back and forth while the camera moves.

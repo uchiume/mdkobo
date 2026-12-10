@@ -1,6 +1,6 @@
 ﻿#include "framework.h"
 
-HINSTANCE g_hInst = NULL;	// この DLL。シェーダーと立方体のリソースを読み込む
+HINSTANCE g_hInst = NULL;	// この DLL。シェーダーのリソースを読み込む
 
 BOOL APIENTRY DllMain( HMODULE hModule,
                        DWORD  ul_reason_for_call,

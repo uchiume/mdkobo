@@ -123,14 +123,14 @@
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>../../glTF-SDK/GLTFSDK/Inc;../../thirdparty/lodepng;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>../../glTF-SDK/GLTFSDK/Inc;../../glTF-SDK/Build/RapidJSON-src/include;../../thirdparty/lodepng;../../thirdparty/draco/src;../../thirdparty/draco/build;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalDependencies>GLTFSDK.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <AdditionalLibraryDirectories>..\..\\glTF-SDK\Build\GLTFSDK\Debug</AdditionalLibraryDirectories>
+      <AdditionalDependencies>GLTFSDK.lib;draco.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>..\..\\glTF-SDK\Build\GLTFSDK\Debug;..\..\thirdparty\draco\build\Debug</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -144,14 +144,14 @@
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>../../glTF-SDK/GLTFSDK/Inc;../../thirdparty/lodepng;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>../../glTF-SDK/GLTFSDK/Inc;../../glTF-SDK/Build/RapidJSON-src/include;../../thirdparty/lodepng;../../thirdparty/draco/src;../../thirdparty/draco/build;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalDependencies>GLTFSDK.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <AdditionalLibraryDirectories>..\..\glTF-SDK\Build\GLTFSDK\Release</AdditionalLibraryDirectories>
+      <AdditionalDependencies>GLTFSDK.lib;draco.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>..\..\glTF-SDK\Build\GLTFSDK\Release;..\..\thirdparty\draco\build\Release</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>

@@ -5,6 +5,14 @@
 #include <GLTFSDK/GLBResourceReader.h>
 #include <GLTFSDK/Deserialize.h>
 #include <GLTFSDK/MeshPrimitiveUtils.h>
+#include <GLTFSDK/RapidJsonUtils.h>
+
+// KHR_draco_mesh_compression の展開 (Google Draco)。
+// Draco のソースには CP932 で表せない文字があるので、その警告 (C4819) だけを抑える
+#pragma warning(push)
+#pragma warning(disable : 4819)
+#include <draco/compression/decode.h>
+#pragma warning(pop)
 
 #if __EMSCRIPTEN__
 #include <filesystem>
@@ -219,6 +227,114 @@ namespace
             }
             values.push_back(value);
             pos += (size_t)(pEnd - pStart);
+        }
+    }
+
+    // KHR_draco_mesh_compression の内容
+    struct DracoPrimitive
+    {
+        std::string bufferViewId;               // 圧縮したデータの bufferView
+        std::map<std::string, int> attributes;  // 属性名 (POSITION など) -> Draco の属性 ID
+    };
+
+    const char* const KHR_DRACO_MESH_COMPRESSION = "KHR_draco_mesh_compression";
+
+    // primitive が KHR_draco_mesh_compression を持っていれば内容を読む
+    bool GetDracoPrimitive(const Document& document, const MeshPrimitive& primitive, DracoPrimitive& draco)
+    {
+        auto it = primitive.extensions.find(KHR_DRACO_MESH_COMPRESSION);
+        if (it == primitive.extensions.end())
+        {
+            return false;
+        }
+
+        auto json = RapidJsonUtils::CreateDocumentFromString(it->second);
+        if (!json.IsObject() || !json.HasMember("bufferView") || !json["bufferView"].IsUint()
+            || !json.HasMember("attributes") || !json["attributes"].IsObject())
+        {
+            throw GLTFException("Invalid KHR_draco_mesh_compression");
+        }
+        const size_t nBufferView = json["bufferView"].GetUint();
+        if (nBufferView >= document.bufferViews.Size())
+        {
+            throw GLTFException("KHR_draco_mesh_compression: bufferView is out of range");
+        }
+
+        draco.bufferViewId = document.bufferViews[nBufferView].id;
+        draco.attributes.clear();
+        // GetObject() は Windows のマクロ (GetObjectW) と衝突するので、MemberBegin/MemberEnd で回す
+        const auto& attributes = json["attributes"];
+        for (auto it = attributes.MemberBegin(); it != attributes.MemberEnd(); ++it)
+        {
+            if (it->value.IsInt())
+            {
+                draco.attributes[it->name.GetString()] = it->value.GetInt();
+            }
+        }
+        return true;
+    }
+
+    // Draco の属性を float の配列にする (正規化された整数は 0～1 / -1～1 になる)。
+    // Draco に含まれない属性は空のままにする
+    void ReadDracoAttribute(const draco::Mesh& mesh, const DracoPrimitive& draco, const char* pszName, int nComponents, std::vector<float>& values)
+    {
+        values.clear();
+        auto it = draco.attributes.find(pszName);
+        if (it == draco.attributes.end())
+        {
+            return;
+        }
+
+        const draco::PointAttribute* pAttribute = mesh.GetAttributeByUniqueId((uint32_t)it->second);
+        if (pAttribute == NULL || pAttribute->num_components() != nComponents)
+        {
+            throw GLTFException(std::string("KHR_draco_mesh_compression: invalid attribute ") + pszName);
+        }
+
+        values.resize((size_t)mesh.num_points() * nComponents);
+        for (draco::PointIndex i(0); i < mesh.num_points(); ++i)
+        {
+            if (!pAttribute->ConvertValue<float>(pAttribute->mapped_index(i), (int8_t)nComponents, &values[(size_t)i.value() * nComponents]))
+            {
+                throw GLTFException(std::string("KHR_draco_mesh_compression: cannot convert attribute ") + pszName);
+            }
+        }
+    }
+
+    // KHR_draco_mesh_compression の bufferView を展開して、頂点 (POSITION, NORMAL, TEXCOORD_0) と三角形リストのインデックスを取り出す。
+    // 頂点の順番は Draco が決めるので、元の accessor の順番とは限らない (インデックスはこの頂点を指す)
+    void DecodeDracoPrimitive(const Document& document, const GLTFResourceReader& reader, const DracoPrimitive& draco,
+        std::vector<float>& positions, std::vector<float>& normals, std::vector<float>& texCoords, std::vector<unsigned int>& indices)
+    {
+        std::vector<uint8_t> data = reader.ReadBinaryData<uint8_t>(document, document.bufferViews.Get(draco.bufferViewId));
+
+        draco::DecoderBuffer buffer;
+        buffer.Init(reinterpret_cast<const char*>(data.data()), data.size());
+        draco::Decoder decoder;
+        auto result = decoder.DecodeMeshFromBuffer(&buffer);
+        if (!result.ok())
+        {
+            throw GLTFException("KHR_draco_mesh_compression: " + result.status().error_msg_string());
+        }
+        std::unique_ptr<draco::Mesh> mesh = std::move(result).value();
+
+        ReadDracoAttribute(*mesh, draco, ACCESSOR_POSITION, 3, positions);
+        if (positions.empty())
+        {
+            throw GLTFException("KHR_draco_mesh_compression: no POSITION");
+        }
+        ReadDracoAttribute(*mesh, draco, ACCESSOR_NORMAL, 3, normals);
+        ReadDracoAttribute(*mesh, draco, ACCESSOR_TEXCOORD_0, 2, texCoords);
+
+        // 点群なら面がないので、インデックスは空になる
+        indices.resize((size_t)mesh->num_faces() * 3);
+        for (draco::FaceIndex f(0); f < mesh->num_faces(); ++f)
+        {
+            const draco::Mesh::Face& face = mesh->face(f);
+            for (int k = 0; k < 3; k++)
+            {
+                indices[(size_t)f.value() * 3 + k] = face[k].value();
+            }
         }
     }
 
@@ -594,6 +710,8 @@ bool CMDKglTF::LoadModel(std::unique_ptr<IStreamReader> streamReader, const fs::
         std::map<std::tuple<std::string, std::string, std::string>, int> vertexDataMap;
         // indices の accessor ID (なければ POSITION の accessor ID), モード -> indexData のインデックス
         std::map<std::tuple<std::string, std::string, int>, int> indexDataMap;
+        // KHR_draco_mesh_compression の bufferView ID -> vertexData と indexData のインデックス
+        std::map<std::string, std::pair<int, int>> dracoDataMap;
 
         pData->meshes.resize(document.meshes.Size());
         for (size_t i = 0; i < document.meshes.Size(); i++)
@@ -607,6 +725,37 @@ bool CMDKglTF::LoadModel(std::unique_ptr<IStreamReader> streamReader, const fs::
             {
                 const MeshPrimitive& primitive = src.primitives[j];
                 MDKglTFData::Primitive& data = dst.primitives[j];
+                data.nMaterial = GetIndexFromId(document.materials, primitive.materialId);
+
+                // Draco で圧縮された primitive は、accessor ではなく拡張の bufferView から頂点とインデックスを一緒に取り出す
+                DracoPrimitive draco;
+                if (GetDracoPrimitive(document, primitive, draco))
+                {
+                    auto itDraco = dracoDataMap.find(draco.bufferViewId);
+                    if (itDraco != dracoDataMap.end())
+                    {
+                        data.nVertexData = itDraco->second.first;
+                        data.nIndexData = itDraco->second.second;
+                        continue;
+                    }
+
+                    MDKglTFData::VertexData vertex;
+                    std::vector<unsigned int> indices;
+                    DecodeDracoPrimitive(document, *resourceReader, draco, vertex.positions, vertex.normals, vertex.texCoords, indices);
+
+                    data.nVertexData = (int)pData->vertexData.size();
+                    pData->vertexData.push_back(std::move(vertex));
+
+                    // 面があれば三角形リスト (Draco は三角形と点群だけを扱う)
+                    data.nIndexData = -1;
+                    if (!indices.empty() && (primitive.mode == MESH_TRIANGLES || primitive.mode == MESH_TRIANGLE_STRIP || primitive.mode == MESH_TRIANGLE_FAN))
+                    {
+                        data.nIndexData = (int)pData->indexData.size();
+                        pData->indexData.push_back(std::move(indices));
+                    }
+                    dracoDataMap[draco.bufferViewId] = std::make_pair(data.nVertexData, data.nIndexData);
+                    continue;
+                }
 
                 std::string positionId = primitive.GetAttributeAccessorId(ACCESSOR_POSITION);
                 std::string normalId;
@@ -658,7 +807,6 @@ bool CMDKglTF::LoadModel(std::unique_ptr<IStreamReader> streamReader, const fs::
                         indexDataMap[indexKey] = data.nIndexData;
                     }
                 }
-                data.nMaterial = GetIndexFromId(document.materials, primitive.materialId);
             }
         }
 

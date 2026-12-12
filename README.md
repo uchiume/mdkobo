@@ -14,6 +14,7 @@ It shows a textured cube (glTF format) that is embedded in `mdkgltf.dll` as a re
   - Reads meshes (positions, normals, `TEXCOORD_0`, indices), materials, and the node hierarchy
   - Reads node-level `MSFT_lod` (the `ids` of the lower LOD nodes and the `MSFT_screencoverage` values in `extras`)
   - Triangle strips and fans are converted to triangle lists
+  - Reads meshes compressed with `KHR_draco_mesh_compression` (decoded with [Draco](https://github.com/google/draco)). The decoded vertices are in Draco's order, and triangles that the encoder removed (degenerate triangles) are not restored
   - Vertex data and indices shared by several primitives are read once and uploaded to the GPU once
   - Each node is drawn with its world matrix, and each primitive with its material's base color and base color texture
   - Texture images: PNG (decoded to RGBA with [LodePNG](https://github.com/lvandeve/lodepng)) and DDS (DXT1, DXT3, DXT5, uploaded compressed as BC1, BC2, BC3 with the mipmaps in the file, read in the same way as `loadDDS` in the [opengl-tutorial](https://www.opengl-tutorial.org/beginners-tutorials/tutorial-5-a-textured-cube/)). The format is detected from the image data, so a DDS file can be referenced from `uri`
@@ -53,11 +54,12 @@ It shows a textured cube (glTF format) that is embedded in `mdkgltf.dll` as a re
 | [GLM](https://github.com/g-truc/glm) | Placed in `thirdparty\glm` next to this repository (see below) |
 | [LodePNG](https://github.com/lvandeve/lodepng) | Placed in `thirdparty\lodepng` next to this repository (see below). `lodepng.cpp` is compiled into `mdkgltf` |
 | [Microsoft glTF SDK](https://github.com/microsoft/glTF-SDK) | Placed in `glTF-SDK` next to this repository and built for x64 Debug and Release (see below) |
-| [CMake](https://cmake.org/) | Needed to build the glTF SDK |
+| [Draco](https://github.com/google/draco) (1.5.9 tested) | Placed in `thirdparty\draco` next to this repository and built for x64 Debug and Release (see below) |
+| [CMake](https://cmake.org/) | Needed to build the glTF SDK and Draco |
 
 ### Directory layout
 
-GLM, LodePNG, and the glTF SDK are not included in this repository. Put them next to the repository folder:
+GLM, LodePNG, the glTF SDK, and Draco are not included in this repository. Put them next to the repository folder:
 
 ```
 any-folder\
@@ -70,6 +72,9 @@ any-folder\
 │   ├─ GLTFSDK\Inc\
 │   └─ Build\GLTFSDK\Debug\GLTFSDK.lib, Release\GLTFSDK.lib
 └─ thirdparty\
+    ├─ draco\
+    │   ├─ src\
+    │   └─ build\Debug\draco.lib, Release\draco.lib (and draco\draco_features.h)
     ├─ glm\
     │   └─ glm\glm.hpp
     └─ lodepng\
@@ -87,6 +92,19 @@ cd glTF-SDK
 cmake -S . -B Build -G "Visual Studio 17 2022" -A x64
 cmake --build Build --config Debug --target GLTFSDK
 cmake --build Build --config Release --target GLTFSDK
+```
+
+### Building Draco
+
+Build the `draco` static library into its `build` folder in both Debug and Release (`mdkgltf` also uses the generated `build\draco\draco_features.h`):
+
+```bat
+cd any-folder\thirdparty
+git clone --depth 1 --branch 1.5.9 https://github.com/google/draco.git
+cd draco
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Debug --target draco
+cmake --build build --config Release --target draco
 ```
 
 ### Vulkan SDK location

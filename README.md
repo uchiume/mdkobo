@@ -7,6 +7,7 @@ It shows a textured cube (glTF format) that is embedded in `mdkgltf.dll` as a re
 ## Features
 
 - Plain Win32 API and Vulkan 1.1 (no framework)
+- The Vulkan renderer (`mdkvulkan.dll`) is shared with [mdkvr](https://github.com/uchiume/mdkvr), a VR viewer: the sources in `mdkvulkan\` are the same in both repositories. mdkobo uses its window API (`Init` and `Draw`), and mdkvr its VR API (`InitStereo` and `DrawStereo`)
 - Built-in cube model
   - The model (`Cube.gltf`, `Cube.bin`) and its texture (`Cube.png`; `Cube.dds` is also embedded) are resources of `mdkgltf.dll`, and are loaded with the same glTF loader as files (`CMDKglTF::LoadglTFResource`)
   - The shaders are resources of `mdkvulkan.dll`
@@ -40,6 +41,7 @@ It shows a textured cube (glTF format) that is embedded in `mdkgltf.dll` as a re
 
 | Feature | Required | Notes |
 | --- | --- | --- |
+| `multiview` (Vulkan 1.1) | Yes | The scene is drawn with a multiview render pass with one view (the same render pass draws both eyes in mdkvr). The program stops with an error if it is not supported |
 | `drawIndirectFirstInstance` | Yes | The start of each indirect draw's instance list is passed as `firstInstance`. The program stops with an error if it is not supported |
 | `multiDrawIndirect` | No | Without it, the indirect draws are issued one at a time |
 | `VK_EXT_sampler_filter_minmax` (for `D32_SFLOAT` and `R32_SFLOAT`) | No | Needed to build the depth pyramid. Without it, occlusion culling is not available (`Occlusion N/A` in the title bar) |
@@ -109,13 +111,7 @@ cmake --build build --config Release --target draco
 
 ### Vulkan SDK location
 
-The `mdkvulkan` project uses the Vulkan SDK in the folder given by the `VULKAN_SDK` environment variable (the include files, `vulkan-1.lib`, and `glslc.exe`). The Vulkan SDK installer sets this variable, so usually nothing has to be changed. `mdkobo` itself does not use the Vulkan SDK. In `mdkvulkan\mdkvulkan.vcxproj` it is used as:
-
-```xml
-<PropertyGroup Label="UserMacros">
-  <VulkanSDKDir>$(VULKAN_SDK)</VulkanSDKDir>
-</PropertyGroup>
-```
+The `mdkvulkan` project uses the Vulkan SDK in the folder given by the `VULKAN_SDK` environment variable (the include files, `vulkan-1.lib`, and `glslc.exe`). The Vulkan SDK installer sets this variable, so usually nothing has to be changed. `mdkobo` itself does not use the Vulkan SDK. In `mdkvulkan\mdkvulkan.vcxproj` it is used as `$(VULKAN_SDK)\Include`, `$(VULKAN_SDK)\Lib`, and `$(VULKAN_SDK)\Bin\glslc.exe`.
 
 If the variable is not set, the build stops with the error "The VULKAN_SDK environment variable is not set". After installing the SDK or changing the variable, restart Visual Studio so that it sees the new value.
 
@@ -209,7 +205,7 @@ Tested with the `MSFT_lod` samples of Babylon.js (`msft-lod.gltf`, `MSFT_lod_tes
 
 ### Frustum culling
 
-Objects outside the view frustum are not drawn. As in the `computecullandlod` example of [Sascha Willems' Vulkan examples](https://github.com/SaschaWillems/Vulkan), the culling compute shader tests the bounding sphere of each object against the six planes of the frustum (left, right, bottom, top, near, and far) and does not draw the objects that are completely outside one of them. The planes are built in view space from the projection matrix, so no extra buffer is needed.
+Objects outside the view frustum are not drawn. As in the `computecullandlod` example of [Sascha Willems' Vulkan examples](https://github.com/SaschaWillems/Vulkan), the culling compute shader tests the bounding sphere of each object against the six planes of the frustum (left, right, bottom, top, near, and far) and does not draw the objects that are completely outside one of them. The frustum (its view matrix, the slopes of its four sides, and the near and far distances) is computed on the CPU from the view and projection matrices every frame and passed to the shader in a uniform buffer, and the planes are built from it in the shader. (In mdkvr the same code computes one frustum that contains the frusta of both eyes.)
 
 The test runs in both the early and the late pass, before the occlusion test, and works whether occlusion culling is on or off. It is conservative (an object is culled only when its whole bounding sphere is outside), so the image is the same as with culling off.
 
@@ -269,10 +265,10 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkobo\mdkobo.cpp` | Entry point (takes the mode and the glTF file name from the command line) and message loop |
 | `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls (camera), frame rate measurement, and the title bar display. It draws through `CMDKVulkan` and does not use Vulkan itself |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information) |
-| `mdkvulkan\mdkvulkan.cpp` / `.h` | `CMDKVulkan` (DLL): Vulkan device, swapchain (with vertical sync switching), the early and late render passes, and frame recording. The header has no Vulkan types, so that `mdkobo` does not need the Vulkan SDK |
-| `mdkvulkan\mdkscene.cpp` / `.h` | `CMDKScene`: loading the built-in cube and the glTF model (both through `CMDKglTF`) into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid, and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
-| `mdkvulkan\mdkvulkan.rc` / `resource.h` | Resources of the DLL (shaders) |
-| `mdkvulkan\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time) |
+| `mdkvulkan\mdkvulkan.cpp` / `.h` | `CMDKVulkan` (DLL, shared with mdkvr): Vulkan device, swapchain (with vertical sync switching), the early and late multiview render passes, and frame recording. The window API (`Init`, `Draw`) draws one view directly into the swapchain images; the VR API (`InitStereo`, `DrawStereo`, used by mdkvr) draws both eyes. The header has no Vulkan types, so that `mdkobo` does not need the Vulkan SDK |
+| `mdkvulkan\mdkscene.cpp` / `.h` | `CMDKScene`: loading the built-in cube and the glTF model (both through `CMDKglTF`) into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid (one for each view), and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
+| `mdkvulkan\mdkvulkan.rc` / `resource.h` | Resources of the DLL (shaders, version information) |
+| `mdkvulkan\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time). The matrices are selected by `gl_ViewIndex` (always 0 in mdkobo) |
 | `mdkvulkan\res\cull.comp` | Compute shader for the early and late culling passes (LOD selection, frustum culling, and occlusion culling). It counts the instances of the indirect draw commands and writes the instance lists |
 | `mdkvulkan\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
 | `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF from a file or from the DLL's resources with the glTF SDK and returns materials, meshes, shared vertex data and indices, nodes (with `MSFT_lod`), textures, and decoded images (PNG and DDS) as plain structures, so that `mdkobo` does not need to link the glTF SDK |

@@ -13,11 +13,12 @@
 
 extern HINSTANCE g_hInst;	// mdkvulkan.dll (シェーダーはこの DLL のリソース)
 
-// シェーダーの SceneUniforms ブロック (std140) と同じ並び。フレームごとに 1 回書き換える
+// シェーダーの SceneUniforms ブロック (std140) と同じ並び。フレームごとに 1 回書き換える。
+// P と V は目ごと (シェーダーが gl_ViewIndex で選ぶ)
 struct SceneUniforms
 {
-	glm::mat4 P;
-	glm::mat4 V;
+	glm::mat4 P[CMDKScene::MAX_VIEWS];
+	glm::mat4 V[CMDKScene::MAX_VIEWS];
 	glm::vec4 LightPosition_worldspace;
 };
 
@@ -32,14 +33,28 @@ struct GPUObject
 	glm::vec4 Lod;				// MSFT_lod : 画面占有率の下限, 上限 (負なら上限なし), LOD レベル, 0
 };
 
+// cull.comp の CullUniforms ブロック (std140) と同じ並び。両目で共通の値で、フレームごとに 1 回書き換える
+struct CullUniforms
+{
+	// 視錐台カリング : 両目の視錐台を包む 1 つの視錐台。
+	// FrustumView はワールド → その視錐台の視点 (両目の後ろ) の座標への変換。
+	// FrustumTan は中心からの各辺の傾き (x/距離, y/距離) で、左, 右, 下, 上 の順 (外向きが正)。
+	// FrustumDepth は x = near, y = far (視点から前方への距離), z = 1 なら判定しない (すべて視錐台の中とする)
+	glm::mat4 FrustumView;
+	glm::vec4 FrustumTan;
+	glm::vec4 FrustumDepth;
+	// LOD : xyz = 両目の中点 (ワールド座標), w = 両目の P00 * P11 の平均 (画面占有率の倍率)
+	glm::vec4 LodEye;
+	// オクルージョンカリング : 目ごとのビュー行列と射影 (x = P00, y = P11, z = P20, w = P21。y と w は Y 反転前の値)、
+	// OcclusionDepth は x = near, y = far, z = ビューの数
+	glm::mat4 OcclusionView[CMDKScene::MAX_VIEWS];
+	glm::vec4 OcclusionProj[CMDKScene::MAX_VIEWS];
+	glm::vec4 OcclusionDepth;
+};
+
 // cull.comp の push constant と同じ並び
 struct CullParams
 {
-	glm::mat4 View;
-	float P00;
-	float P11;
-	float znear;
-	float zfar;
 	float pyramidWidth;
 	float pyramidHeight;
 	uint32_t objectCount;
@@ -62,9 +77,150 @@ struct GPUCullStats
 	uint32_t nLodSkipped;
 };
 
-static const glm::vec4 LIGHT_POSITION(4, 4, -4, 1);
+// ライト位置 (ワールド座標) の初期値。SetLightPosition で変える
+static const glm::vec4 DEFAULT_LIGHT_POSITION(4, 4, -4, 1);
 static const uint32_t CULL_GROUP_SIZE = 64;			// cull.comp の local_size_x
 static const uint32_t REDUCE_GROUP_SIZE = 16;		// depthreduce.comp の local_size_x, y
+
+// 射影行列 (GetHMDMatrixProjectionEye と同じ frustumRH_ZO の Y 反転) から、視錐台の辺の傾きと near, far を求める。
+// 視点座標 (前方が -z) で、距離 d (= -z) の位置での x/d, y/d の範囲 [xMin, xMax], [yMin, yMax]
+static void GetProjectionExtent(const glm::mat4& P, float* pxMin, float* pxMax, float* pyMin, float* pyMax, float* pNear, float* pFar)
+{
+	// NDC の x = P00 * (x/d) - P20 なので、x_ndc = ±1 のとき x/d = (±1 + P20) / P00。y も同じ (Y 反転で P11, P21 が
+	// どちらも符号が変わるので、2 つの値が入れ替わるだけ)
+	float x0 = (-1.0f + P[2][0]) / P[0][0];
+	float x1 = (1.0f + P[2][0]) / P[0][0];
+	float y0 = (-1.0f + P[2][1]) / P[1][1];
+	float y1 = (1.0f + P[2][1]) / P[1][1];
+	*pxMin = std::min(x0, x1);
+	*pxMax = std::max(x0, x1);
+	*pyMin = std::min(y0, y1);
+	*pyMax = std::max(y0, y1);
+	// [2][2] = f / (n - f), [3][2] = -f n / (f - n)
+	float A = P[2][2];
+	float B = P[3][2];
+	*pNear = B / A;
+	*pFar = B / (A + 1.0f);
+}
+
+// 両目の視錐台を包む 1 つの視錐台を作る (視錐台カリング用)。
+// 向きは左目と同じにし、視点は両目の中点の真後ろの、両目がちょうど中に入る位置に置く。
+// 辺の傾きは、両目の視錐台の 4 隅の方向のうち最も外側のもの。視点 (頂点) が両目を含み、辺の傾きが
+// どの目の視線の方向も含むので、両目の視錐台 (錐体なので、目の位置 + 隅の方向の凸包) はこの中に入る。
+// 両目の向きが大きく違う (隅の方向が後ろを向く) などで作れないときは false を返す
+// ビューが 1 つ (2 つの目が同じ行列) のときは、そのビューの視錐台そのものになる
+static bool ComputeCullFrustum(const glm::mat4 Views[CMDKScene::MAX_VIEWS], const glm::mat4 Projections[CMDKScene::MAX_VIEWS],
+	glm::mat4* pFrustumView, glm::vec4* pFrustumTan, glm::vec4* pFrustumDepth)
+{
+	const uint32_t N = CMDKScene::MAX_VIEWS;
+	glm::mat4 eyeToWorld[N];
+	glm::vec3 mid(0.0f);
+	for (uint32_t i = 0; i < N; i++)
+	{
+		eyeToWorld[i] = glm::inverse(Views[i]);
+		mid += glm::vec3(eyeToWorld[i][3]) / (float)N;
+	}
+	// 包む視錐台の座標軸 (ワールド → 包む視錐台の座標は R の転置)
+	glm::mat3 R = glm::mat3(eyeToWorld[0]);
+	glm::mat3 Rt = glm::transpose(R);
+
+	const float MIN_TAN = 1.0e-3f;
+	float tan[4] = { -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };	// 左, 右, 下, 上
+	glm::vec3 eyes[N];
+	glm::vec3 nearCorners[N][4];
+	glm::vec3 farCorners[N][4];
+	for (uint32_t i = 0; i < N; i++)
+	{
+		float xMin, xMax, yMin, yMax, zNear, zFar;
+		GetProjectionExtent(Projections[i], &xMin, &xMax, &yMin, &yMax, &zNear, &zFar);
+		glm::mat3 eyeR = Rt * glm::mat3(eyeToWorld[i]);		// 目の座標 → 包む視錐台の座標 (回転)
+		eyes[i] = Rt * (glm::vec3(eyeToWorld[i][3]) - mid);
+		const glm::vec2 corners[4] = { { xMin, yMin }, { xMax, yMin }, { xMin, yMax }, { xMax, yMax } };
+		for (int c = 0; c < 4; c++)
+		{
+			glm::vec3 dir = eyeR * glm::vec3(corners[c], -1.0f);
+			if (dir.z > -1.0e-4f)
+			{
+				return false;
+			}
+			float sx = dir.x / -dir.z;
+			float sy = dir.y / -dir.z;
+			tan[0] = std::max(tan[0], -sx);
+			tan[1] = std::max(tan[1], sx);
+			tan[2] = std::max(tan[2], -sy);
+			tan[3] = std::max(tan[3], sy);
+			nearCorners[i][c] = eyes[i] + dir * zNear;
+			farCorners[i][c] = eyes[i] + dir * zFar;
+		}
+	}
+	for (int k = 0; k < 4; k++)
+	{
+		if (tan[k] < MIN_TAN)
+		{
+			return false;
+		}
+	}
+
+	// 視点 (0, 0, az) : どの目も 4 つの辺の内側に入る最も前の位置
+	float az = -FLT_MAX;
+	for (uint32_t i = 0; i < N; i++)
+	{
+		const glm::vec3& p = eyes[i];
+		float back = std::max({ 0.0f, -p.x / tan[0], p.x / tan[1], -p.y / tan[2], p.y / tan[3] });
+		az = std::max(az, p.z + back);
+	}
+
+	// near, far : 視点から前方 (-z) への距離。両目の near 面の隅の最も手前と far 面の隅の最も奥
+	float zNear = FLT_MAX;
+	float zFar = 0.0f;
+	for (uint32_t i = 0; i < N; i++)
+	{
+		for (int c = 0; c < 4; c++)
+		{
+			zNear = std::min(zNear, az - nearCorners[i][c].z);
+			zFar = std::max(zFar, az - farCorners[i][c].z);
+		}
+	}
+
+	glm::vec3 apex = mid + R * glm::vec3(0.0f, 0.0f, az);
+	*pFrustumView = glm::mat4(Rt) * glm::translate(glm::mat4(1.0f), -apex);
+	*pFrustumTan = glm::vec4(tan[0], tan[1], tan[2], tan[3]);
+	*pFrustumDepth = glm::vec4(std::max(zNear, 0.0f), zFar, 0.0f, 0.0f);
+	return true;
+}
+
+// ビューが 1 つのときは、Views と Projections の 2 番目に 1 番目と同じ行列が入っている
+// (視錐台と LOD の視点は 1 つのビューのものと同じになる)
+static void ComputeCullUniforms(const glm::mat4 Views[CMDKScene::MAX_VIEWS], const glm::mat4 Projections[CMDKScene::MAX_VIEWS],
+	uint32_t nViewCount, CullUniforms* pUniforms)
+{
+	if (!ComputeCullFrustum(Views, Projections, &pUniforms->FrustumView, &pUniforms->FrustumTan, &pUniforms->FrustumDepth))
+	{
+		pUniforms->FrustumView = Views[0];
+		pUniforms->FrustumTan = glm::vec4(1.0f);
+		pUniforms->FrustumDepth = glm::vec4(0.0f, 1.0f, 1.0f, 0.0f);	// z = 1 : 判定しない
+	}
+
+	glm::vec3 mid(0.0f);
+	float scale = 0.0f;
+	for (uint32_t i = 0; i < CMDKScene::MAX_VIEWS; i++)
+	{
+		mid += glm::vec3(glm::inverse(Views[i])[3]) / (float)CMDKScene::MAX_VIEWS;
+		scale += fabsf(Projections[i][0][0] * Projections[i][1][1]) / (float)CMDKScene::MAX_VIEWS;
+	}
+	pUniforms->LodEye = glm::vec4(mid, scale);
+
+	for (uint32_t i = 0; i < CMDKScene::MAX_VIEWS; i++)
+	{
+		const glm::mat4& P = Projections[i];
+		pUniforms->OcclusionView[i] = Views[i];
+		// GetHMDMatrixProjectionEye は Y の行全体を反転しているので、P11 と P21 の符号を戻す
+		pUniforms->OcclusionProj[i] = glm::vec4(P[0][0], -P[1][1], P[2][0], -P[2][1]);
+	}
+	float xMin, xMax, yMin, yMax, zNear, zFar;
+	GetProjectionExtent(Projections[0], &xMin, &xMax, &yMin, &yMax, &zNear, &zFar);
+	pUniforms->OcclusionDepth = glm::vec4(zNear, zFar, (float)nViewCount, 0.0f);
+}
 
 CMDKScene::CMDKScene()
 	: m_context()
@@ -74,9 +230,10 @@ CMDKScene::CMDKScene()
 	, m_pipeline(VK_NULL_HANDLE)
 	, m_uniformBuffer(VK_NULL_HANDLE)
 	, m_uniformMemory(VK_NULL_HANDLE)
+	, m_cullUniformBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_sampler(VK_NULL_HANDLE)
-	, m_View(1.0f)
-	, m_Projection(1.0f)
+	, m_World(1.0f)
+	, m_LightPosition(DEFAULT_LIGHT_POSITION)
 	, m_vertexBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_indexBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_objectBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
@@ -87,7 +244,8 @@ CMDKScene::CMDKScene()
 	, m_pStats(NULL)
 	, m_nObjectCount(0)
 	, m_nDrawCount(0)
-	, m_bOcclusion(true)
+	// オクルージョンカリングは VK_EXT_sampler_filter_minmax があるときだけ ON にする (Init で決める)
+	, m_bOcclusion(false)
 	, m_bFrustum(true)
 	, m_bLod(true)
 	, m_cullSetLayout(VK_NULL_HANDLE)
@@ -99,7 +257,6 @@ CMDKScene::CMDKScene()
 	, m_reduceSampler(VK_NULL_HANDLE)
 	, m_pyramidPool(VK_NULL_HANDLE)
 	, m_depthImage(VK_NULL_HANDLE)
-	, m_depthView(VK_NULL_HANDLE)
 	, m_pyramidImage(VK_NULL_HANDLE)
 	, m_pyramidMemory(VK_NULL_HANDLE)
 	, m_pyramidView(VK_NULL_HANDLE)
@@ -117,6 +274,12 @@ CMDKScene::CMDKScene()
 		m_indirectBuffers[i] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 		m_cullSets[i] = VK_NULL_HANDLE;
 	}
+	for (uint32_t i = 0; i < MAX_VIEWS; i++)
+	{
+		m_Views[i] = glm::mat4(1.0f);
+		m_Projections[i] = glm::mat4(1.0f);
+		m_depthViews[i] = VK_NULL_HANDLE;
+	}
 }
 
 CMDKScene::~CMDKScene()
@@ -129,31 +292,32 @@ void CMDKScene::SetglTFFile(const TCHAR* pszName)
 	m_glTFFile = (pszName != NULL) ? pszName : _T("");
 }
 
-bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
+bool CMDKScene::Init(const MDKVulkanContext& context)
 {
 	m_context = context;
-	m_bOcclusion = m_context.bSamplerMinMax;
+	if (m_context.nViewCount < 1 || m_context.nViewCount > MAX_VIEWS)
+	{
+		return false;
+	}
+	m_bOcclusion = IsOcclusionCullingSupported();
 
-	// Projection matrix : Vulkan は深度が 0..1 で、Y 軸が下向き
-	glm::mat4 Projection = glm::perspectiveRH_ZO(glm::radians(45.0f), (float)nWidth / (float)nHeight, 0.1f, 100.0f);
-	Projection[1][1] *= -1.0f;
-
-	// Camera matrix
-	glm::mat4 View = glm::lookAt(
-		glm::vec3(4, 3, -3), // Camera is at (4,3,-3), in World Space
-		glm::vec3(0, 0, 0), // and looks at the origin
-		glm::vec3(0, 1, 0)  // Head is up (set to 0,-1,0 to look upside-down)
-	);
-	m_View = View;
-	m_Projection = Projection;
-
-	// 初期値を書き込んでおく (ビューが変わったら SetViewProjection で書き換える)
+	// 初期値を書き込んでおく (視点が分かったら SetViewProjection で書き換える)
 	SceneUniforms uniforms;
-	uniforms.P = Projection;
-	uniforms.V = View;
-	uniforms.LightPosition_worldspace = LIGHT_POSITION;
+	for (uint32_t i = 0; i < MAX_VIEWS; i++)
+	{
+		uniforms.P[i] = m_Projections[i];
+		uniforms.V[i] = m_Views[i];
+	}
+	uniforms.LightPosition_worldspace = m_LightPosition;
 	if (!CreateBuffer(sizeof(uniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &uniforms, &m_uniformBuffer, &m_uniformMemory))
+	{
+		return false;
+	}
+	CullUniforms cullUniforms;
+	ComputeCullUniforms(m_Views, m_Projections, m_context.nViewCount, &cullUniforms);
+	if (!CreateBuffer(sizeof(cullUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &cullUniforms, &m_cullUniformBuffer.buffer, &m_cullUniformBuffer.memory))
 	{
 		return false;
 	}
@@ -216,26 +380,40 @@ bool CMDKScene::Init(const MDKVulkanContext& context, int nWidth, int nHeight)
 }
 
 // GPU がユニフォームバッファを使っていないとき (フェンスを待った後) に呼ぶこと
-void CMDKScene::SetViewProjection(const glm::mat4& View, const glm::mat4& Projection)
+void CMDKScene::SetViewProjection(const glm::mat4 Views[MAX_VIEWS], const glm::mat4 Projections[MAX_VIEWS])
 {
-	m_View = View;
-	m_Projection = Projection;
+	SceneUniforms uniforms;
+	for (uint32_t i = 0; i < MAX_VIEWS; i++)
+	{
+		m_Views[i] = Views[i];
+		m_Projections[i] = Projections[i];
+		uniforms.P[i] = Projections[i];
+		uniforms.V[i] = Views[i];
+	}
+	uniforms.LightPosition_worldspace = m_LightPosition;
 
 	if (m_uniformMemory == VK_NULL_HANDLE)
 	{
 		return;
 	}
 
-	SceneUniforms uniforms;
-	uniforms.P = Projection;
-	uniforms.V = View;
-	uniforms.LightPosition_worldspace = LIGHT_POSITION;
-
 	void* pMapped = NULL;
 	if (vkMapMemory(m_context.device, m_uniformMemory, 0, sizeof(uniforms), 0, &pMapped) == VK_SUCCESS)
 	{
 		memcpy(pMapped, &uniforms, sizeof(uniforms));
 		vkUnmapMemory(m_context.device, m_uniformMemory);
+	}
+
+	// カリング用 : 両目を包む視錐台、LOD の視点 (両目の中点)
+	if (m_cullUniformBuffer.memory != VK_NULL_HANDLE)
+	{
+		CullUniforms cullUniforms;
+		ComputeCullUniforms(m_Views, m_Projections, m_context.nViewCount, &cullUniforms);
+		if (vkMapMemory(m_context.device, m_cullUniformBuffer.memory, 0, sizeof(cullUniforms), 0, &pMapped) == VK_SUCCESS)
+		{
+			memcpy(pMapped, &cullUniforms, sizeof(cullUniforms));
+			vkUnmapMemory(m_context.device, m_cullUniformBuffer.memory);
+		}
 	}
 }
 
@@ -694,7 +872,7 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 			item.nFirstIndex = info.nFirstIndex;
 			item.nIndexCount = primitive.nIndexCount;
 			item.nTexture = 0;	// テクスチャがなければ白
-			item.Model = glm::make_mat4(node.worldMatrix);
+			item.Model = m_World * glm::make_mat4(node.worldMatrix);	// シーンの配置を掛けてワールド座標にする
 			item.BaseColor = glm::vec4(1.0f);
 			MDKglTFMaterial material;
 			if (primitive.nMaterial >= 0 && pglTF->GetMaterial(primitive.nMaterial, &material))
@@ -1293,18 +1471,20 @@ void CMDKScene::EndOneTimeCommands(VkCommandBuffer commandBuffer)
 // カリング (cull.comp) と深度ピラミッド作成 (depthreduce.comp) のパイプラインを作る
 bool CMDKScene::CreateComputePipelines()
 {
-	// cull.comp : 0 物体データ, 1 間接描画コマンド, 2 見えていたか, 3 統計, 4 深度ピラミッド, 5 インスタンスの物体番号
-	VkDescriptorSetLayoutBinding cullBindings[6] = {};
-	for (uint32_t i = 0; i < 6; i++)
+	// cull.comp : 0 物体データ, 1 間接描画コマンド, 2 見えていたか, 3 統計, 4 深度ピラミッド, 5 インスタンスの物体番号,
+	//            6 CullUniforms
+	VkDescriptorSetLayoutBinding cullBindings[7] = {};
+	for (uint32_t i = 0; i < 7; i++)
 	{
 		cullBindings[i].binding = i;
-		cullBindings[i].descriptorType = (i == 4) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		cullBindings[i].descriptorType = (i == 4) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+			: (i == 6) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 		cullBindings[i].descriptorCount = 1;
 		cullBindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 	}
 	VkDescriptorSetLayoutCreateInfo setLayoutInfo = {};
 	setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	setLayoutInfo.bindingCount = 6;
+	setLayoutInfo.bindingCount = 7;
 	setLayoutInfo.pBindings = cullBindings;
 	if (vkCreateDescriptorSetLayout(m_context.device, &setLayoutInfo, NULL, &m_cullSetLayout) != VK_SUCCESS)
 	{
@@ -1405,11 +1585,14 @@ static uint32_t PreviousPow2(uint32_t v)
 	return r;
 }
 
-bool CMDKScene::SetDepthTarget(VkImage depthImage, VkImageView depthView, VkExtent2D extent)
+bool CMDKScene::SetDepthTarget(VkImage depthImage, const VkImageView depthViews[MAX_VIEWS], VkExtent2D extent)
 {
 	ReleaseDepthTarget();
 	m_depthImage = depthImage;
-	m_depthView = depthView;
+	for (uint32_t i = 0; i < MAX_VIEWS; i++)
+	{
+		m_depthViews[i] = (i < m_context.nViewCount) ? depthViews[i] : VK_NULL_HANDLE;
+	}
 	return CreateDepthPyramid(extent);
 }
 
@@ -1417,14 +1600,19 @@ void CMDKScene::ReleaseDepthTarget()
 {
 	DestroyDepthPyramid();
 	m_depthImage = VK_NULL_HANDLE;
-	m_depthView = VK_NULL_HANDLE;
+	for (uint32_t i = 0; i < MAX_VIEWS; i++)
+	{
+		m_depthViews[i] = VK_NULL_HANDLE;
+	}
 }
 
 // 深度ピラミッド (各ミップの 1 テクセルが、その範囲で一番奥の深度を持つ) と、それを使うデスクリプタセットを作る。
+// ビューごとに作る (nViewCount レイヤーの配列画像)。
 // 大きさは画面以下の 2 のべき乗にして、どのミップも前のミップのちょうど半分になるようにする
 bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 {
 	VkDevice device = m_context.device;
+	const uint32_t nViews = m_context.nViewCount;
 	m_nPyramidWidth = PreviousPow2(extent.width);
 	m_nPyramidHeight = PreviousPow2(extent.height);
 	m_nPyramidLevels = 1;
@@ -1439,7 +1627,7 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 	imageInfo.format = VK_FORMAT_R32_SFLOAT;
 	imageInfo.extent = { m_nPyramidWidth, m_nPyramidHeight, 1 };
 	imageInfo.mipLevels = m_nPyramidLevels;
-	imageInfo.arrayLayers = 1;
+	imageInfo.arrayLayers = nViews;
 	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 	imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 	imageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
@@ -1464,17 +1652,19 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 	VkImageViewCreateInfo viewInfo = {};
 	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 	viewInfo.image = m_pyramidImage;
-	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 	viewInfo.format = VK_FORMAT_R32_SFLOAT;
-	viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, m_nPyramidLevels, 0, 1 };
+	viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, m_nPyramidLevels, 0, nViews };
 	if (vkCreateImageView(device, &viewInfo, NULL, &m_pyramidView) != VK_SUCCESS)
 	{
 		return false;
 	}
-	m_pyramidMipViews.resize(m_nPyramidLevels, VK_NULL_HANDLE);
-	for (uint32_t i = 0; i < m_nPyramidLevels; i++)
+	const uint32_t nMipViews = m_nPyramidLevels * nViews;
+	m_pyramidMipViews.resize(nMipViews, VK_NULL_HANDLE);
+	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	for (uint32_t i = 0; i < nMipViews; i++)
 	{
-		viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i, 1, 0, 1 };
+		viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i / nViews, 1, i % nViews, 1 };
 		if (vkCreateImageView(device, &viewInfo, NULL, &m_pyramidMipViews[i]) != VK_SUCCESS)
 		{
 			return false;
@@ -1492,28 +1682,29 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.image = m_pyramidImage;
-	barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, m_nPyramidLevels, 0, 1 };
+	barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, m_nPyramidLevels, 0, nViews };
 	vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
 	EndOneTimeCommands(commandBuffer);
 
-	// デスクリプタセット : ミップごとの作成用 (m_nPyramidLevels 個) と、パスごとのカリング用 (2 個)
-	VkDescriptorPoolSize poolSizes[3] = {
-		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_nPyramidLevels + MDK_PASS_COUNT },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, m_nPyramidLevels },
+	// デスクリプタセット : ミップとビューごとの作成用 (nMipViews 個) と、パスごとのカリング用 (2 個)
+	VkDescriptorPoolSize poolSizes[4] = {
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nMipViews + MDK_PASS_COUNT },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nMipViews },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * MDK_PASS_COUNT },
+		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, MDK_PASS_COUNT },
 	};
 	VkDescriptorPoolCreateInfo poolInfo = {};
 	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	poolInfo.maxSets = m_nPyramidLevels + MDK_PASS_COUNT;
-	poolInfo.poolSizeCount = 3;
+	poolInfo.maxSets = nMipViews + MDK_PASS_COUNT;
+	poolInfo.poolSizeCount = 4;
 	poolInfo.pPoolSizes = poolSizes;
 	if (vkCreateDescriptorPool(device, &poolInfo, NULL, &m_pyramidPool) != VK_SUCCESS)
 	{
 		return false;
 	}
 
-	m_reduceSets.resize(m_nPyramidLevels, VK_NULL_HANDLE);
-	for (uint32_t i = 0; i < m_nPyramidLevels; i++)
+	m_reduceSets.resize(nMipViews, VK_NULL_HANDLE);
+	for (uint32_t i = 0; i < nMipViews; i++)
 	{
 		VkDescriptorSetAllocateInfo setInfo = {};
 		setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1525,10 +1716,11 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 			return false;
 		}
 
-		// 0 番のミップは深度バッファ (early パスの後の DEPTH_STENCIL_READ_ONLY_OPTIMAL) から作る
-		VkDescriptorImageInfo srcInfo = (i == 0)
-			? VkDescriptorImageInfo{ m_reduceSampler, m_depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }
-			: VkDescriptorImageInfo{ m_reduceSampler, m_pyramidMipViews[i - 1], VK_IMAGE_LAYOUT_GENERAL };
+		// 0 番のミップはその目の深度バッファ (early パスの後の DEPTH_STENCIL_READ_ONLY_OPTIMAL) から、
+		// それ以外は同じ目の 1 つ前のミップから作る
+		VkDescriptorImageInfo srcInfo = (i < nViews)
+			? VkDescriptorImageInfo{ m_reduceSampler, m_depthViews[i], VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }
+			: VkDescriptorImageInfo{ m_reduceSampler, m_pyramidMipViews[i - nViews], VK_IMAGE_LAYOUT_GENERAL };
 		VkDescriptorImageInfo dstInfo = { VK_NULL_HANDLE, m_pyramidMipViews[i], VK_IMAGE_LAYOUT_GENERAL };
 		VkWriteDescriptorSet writes[2] = {};
 		writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1559,17 +1751,18 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 			return false;
 		}
 
-		VkDescriptorBufferInfo bufferInfos[6] = {
+		VkDescriptorBufferInfo bufferInfos[7] = {
 			{ m_objectBuffer.buffer, 0, VK_WHOLE_SIZE },
 			{ m_indirectBuffers[nPass].buffer, 0, VK_WHOLE_SIZE },
 			{ m_visibilityBuffer.buffer, 0, VK_WHOLE_SIZE },
 			{ m_statsBuffer.buffer, 0, VK_WHOLE_SIZE },
 			{ VK_NULL_HANDLE, 0, 0 },	// 4 は深度ピラミッド
 			{ m_instanceBuffer.buffer, 0, VK_WHOLE_SIZE },
+			{ m_cullUniformBuffer.buffer, 0, sizeof(CullUniforms) },
 		};
 		VkDescriptorImageInfo pyramidInfo = { m_reduceSampler, m_pyramidView, VK_IMAGE_LAYOUT_GENERAL };
-		VkWriteDescriptorSet writes[6] = {};
-		for (uint32_t i = 0; i < 6; i++)
+		VkWriteDescriptorSet writes[7] = {};
+		for (uint32_t i = 0; i < 7; i++)
 		{
 			writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			writes[i].dstSet = m_cullSets[nPass];
@@ -1577,7 +1770,7 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 			writes[i].descriptorCount = 1;
 			if (i != 4)
 			{
-				writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+				writes[i].descriptorType = (i == 6) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 				writes[i].pBufferInfo = &bufferInfos[i];
 			}
 			else
@@ -1586,7 +1779,7 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 				writes[i].pImageInfo = &pyramidInfo;
 			}
 		}
-		vkUpdateDescriptorSets(device, 6, writes, 0, NULL);
+		vkUpdateDescriptorSets(device, 7, writes, 0, NULL);
 	}
 
 	return true;
@@ -1660,15 +1853,8 @@ void CMDKScene::Cull(VkCommandBuffer commandBuffer, MDKRenderPass pass)
 		return;
 	}
 
+	// 視錐台、LOD の視点、目ごとのビュー・射影は SetViewProjection で CullUniforms に書いてある
 	CullParams params = {};
-	params.View = m_View;
-	params.P00 = m_Projection[0][0];
-	params.P11 = fabsf(m_Projection[1][1]);		// Vulkan 用に Y を反転しているので、元の正の値に戻す
-	// perspectiveRH_ZO の [2][2] = f / (n - f), [3][2] = -f n / (f - n) から near と far を求める
-	float A = m_Projection[2][2];
-	float B = m_Projection[3][2];
-	params.znear = B / A;
-	params.zfar = B / (A + 1.0f);
 	params.pyramidWidth = (float)m_nPyramidWidth;
 	params.pyramidHeight = (float)m_nPyramidHeight;
 	params.objectCount = m_nObjectCount;
@@ -1699,7 +1885,7 @@ void CMDKScene::Cull(VkCommandBuffer commandBuffer, MDKRenderPass pass)
 		0, 1, &barrier, 0, NULL, 0, NULL);
 }
 
-// early パスの深度バッファから深度ピラミッドを作る (レンダーパスの外で呼ぶ)
+// early パスの深度バッファから、ビューごとの深度ピラミッドを作る (レンダーパスの外で呼ぶ)
 void CMDKScene::BuildDepthPyramid(VkCommandBuffer commandBuffer)
 {
 	if (!m_bOcclusion || m_pyramidImage == VK_NULL_HANDLE)
@@ -1714,9 +1900,12 @@ void CMDKScene::BuildDepthPyramid(VkCommandBuffer commandBuffer)
 		uint32_t nHeight = (std::max)(1u, m_nPyramidHeight >> i);
 		glm::vec2 size((float)nWidth, (float)nHeight);
 
-		vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_reducePipelineLayout, 0, 1, &m_reduceSets[i], 0, NULL);
 		vkCmdPushConstants(commandBuffer, m_reducePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), &size);
-		vkCmdDispatch(commandBuffer, (nWidth + REDUCE_GROUP_SIZE - 1) / REDUCE_GROUP_SIZE, (nHeight + REDUCE_GROUP_SIZE - 1) / REDUCE_GROUP_SIZE, 1);
+		for (uint32_t nView = 0; nView < m_context.nViewCount; nView++)
+		{
+			vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_reducePipelineLayout, 0, 1, &m_reduceSets[i * m_context.nViewCount + nView], 0, NULL);
+			vkCmdDispatch(commandBuffer, (nWidth + REDUCE_GROUP_SIZE - 1) / REDUCE_GROUP_SIZE, (nHeight + REDUCE_GROUP_SIZE - 1) / REDUCE_GROUP_SIZE, 1);
+		}
 
 		// このミップを、次のミップの作成と late パスのカリングで読む
 		VkImageMemoryBarrier barrier = {};
@@ -1728,7 +1917,7 @@ void CMDKScene::BuildDepthPyramid(VkCommandBuffer commandBuffer)
 		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barrier.image = m_pyramidImage;
-		barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i, 1, 0, 1 };
+		barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i, 1, 0, m_context.nViewCount };
 		vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
 	}
 }
@@ -1843,6 +2032,7 @@ void CMDKScene::Term()
 	vkDestroySampler(device, m_sampler, NULL);
 	vkDestroyBuffer(device, m_uniformBuffer, NULL);
 	vkFreeMemory(device, m_uniformMemory, NULL);
+	DestroyBuffer(&m_cullUniformBuffer);
 
 	m_pipeline = VK_NULL_HANDLE;
 	m_pipelineLayout = VK_NULL_HANDLE;

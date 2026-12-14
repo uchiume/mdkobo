@@ -1,5 +1,5 @@
-//{{NO_DEPENDENCIES}}
-// mdkvulkan.rc �Ŏg�p
+﻿//{{NO_DEPENDENCIES}}
+// mdkvulkan.rc で使用
 //
 #define IDR_SCENE_VSHADER               102
 #define IDR_SCENE_FSHADER               103

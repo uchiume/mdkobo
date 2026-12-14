@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -69,27 +69,14 @@
   <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
-  <PropertyGroup Label="UserMacros">
-    <VulkanSDKDir>$(VULKAN_SDK)</VulkanSDKDir>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <TargetName>mdkvulkan</TargetName>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
-    <TargetName>mdkvulkan</TargetName>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <TargetName>mdkvulkan</TargetName>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
-    <TargetName>mdkvulkan</TargetName>
-  </PropertyGroup>
+  <PropertyGroup Label="UserMacros" />
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>WIN32;_DEBUG;MDKVULKAN_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -105,9 +92,12 @@
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>WIN32;NDEBUG;MDKVULKAN_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
     </Link>
@@ -118,14 +108,16 @@
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>_DEBUG;MDKVULKAN_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
-      <AdditionalIncludeDirectories>..\mdkgltf;..\..\thirdparty\glm;$(VulkanSDKDir)\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>..\mdkgltf;../../thirdparty/glm;$(VULKAN_SDK)\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <LanguageStandard>stdcpp17</LanguageStandard>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalLibraryDirectories>$(SolutionDir)$(Platform)\$(Configuration);$(VulkanSDKDir)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(SolutionDir)$(Platform)\$(Configuration);$(VULKAN_SDK)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>vulkan-1.lib;mdkgltf.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
@@ -140,14 +132,18 @@
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>NDEBUG;MDKVULKAN_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
-      <AdditionalIncludeDirectories>..\mdkgltf;..\..\thirdparty\glm;$(VulkanSDKDir)\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>..\mdkgltf;../../thirdparty/glm;$(VULKAN_SDK)\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <LanguageStandard>stdcpp17</LanguageStandard>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalLibraryDirectories>$(SolutionDir)$(Platform)\$(Configuration);$(VulkanSDKDir)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(SolutionDir)$(Platform)\$(Configuration);$(VULKAN_SDK)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>vulkan-1.lib;mdkgltf.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
@@ -170,22 +166,22 @@
   </ItemGroup>
   <ItemGroup>
     <CustomBuild Include="res\cull.comp">
-      <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" --target-env=vulkan1.1 "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
       <Message>Compiling shader %(Filename)%(Extension)</Message>
       <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
     </CustomBuild>
     <CustomBuild Include="res\depthreduce.comp">
-      <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" --target-env=vulkan1.1 "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
       <Message>Compiling shader %(Filename)%(Extension)</Message>
       <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
     </CustomBuild>
     <CustomBuild Include="res\scene.frag">
-      <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" --target-env=vulkan1.1 "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
       <Message>Compiling shader %(Filename)%(Extension)</Message>
       <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
     </CustomBuild>
     <CustomBuild Include="res\scene.vert">
-      <Command>"$(VulkanSDKDir)\Bin\glslc.exe" "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" --target-env=vulkan1.1 "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
       <Message>Compiling shader %(Filename)%(Extension)</Message>
       <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
     </CustomBuild>

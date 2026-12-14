@@ -15,7 +15,8 @@ struct MDKVulkanContext
 	VkDevice device;
 	VkQueue queue;
 	VkCommandPool commandPool;
-	VkRenderPass renderPass;			// グラフィックスパイプラインを作るためのレンダーパス (early / late の両方と互換)
+	VkRenderPass renderPass;			// グラフィックスパイプラインを作るためのレンダーパス (early / late の両方と互換。multiview)
+	uint32_t nViewCount;				// multiview のビューの数 (1 : ウィンドウ、2 : 両目)
 	bool bMultiDrawIndirect;			// 1 回の vkCmdDrawIndexedIndirect で複数の描画ができる
 	uint32_t nMaxDrawIndirectCount;		// 1 回の vkCmdDrawIndexedIndirect で描ける数
 	bool bSamplerMinMax;				// MAX リダクションのサンプラーが使える (オクルージョンカリングに必要)
@@ -59,7 +60,7 @@ struct MDKDrawItem
 	uint32_t nFirstIndex;				// 共通のインデックスバッファの中での開始位置
 	uint32_t nIndexCount;
 	uint32_t nTexture;					// CMDKScene::m_textures のインデックス
-	glm::mat4 Model;					// モデルの中での変換 (glTF ではノードのワールド行列)
+	glm::mat4 Model;					// ワールド座標への変換 (シーンの配置 * glTF のノードのワールド行列)
 	glm::vec4 BaseColor;				// テクスチャの色に掛ける色
 	glm::vec4 Sphere;					// ワールド座標での境界球 (xyz = 中心, w = 半径)。カリングに使う
 	// MSFT_lod : LOD グループ全体の境界球 (画面占有率を求める) と、この物体の LOD を描く画面占有率の範囲。
@@ -101,17 +102,26 @@ struct MDKCullStats
 class CMDKScene
 {
 public:
+	// multiview で 1 つ (ウィンドウ) または 2 つ (両目) のビューを描く。シェーダは gl_ViewIndex でビューごとの行列を選ぶ
+	static const uint32_t MAX_VIEWS = 2;
+
 	CMDKScene();
 	virtual ~CMDKScene();
 
 	// 表示する glTF ファイル (Init で読む)。空ならリソースの立方体だけを表示する
 	void SetglTFFile(const TCHAR* pszName);
-	bool Init(const MDKVulkanContext& context, int nWidth, int nHeight);
+	// シーンの配置 (全モデルに掛けるワールド変換) とライトの位置 (ワールド座標)。Init の前に設定する
+	void SetWorld(const glm::mat4& World) { m_World = World; }
+	void SetLightPosition(const glm::vec4& Position) { m_LightPosition = Position; }
+	bool Init(const MDKVulkanContext& context);
 	void Term();
-	void SetViewProjection(const glm::mat4& View, const glm::mat4& Projection);
+	// ビューごとのビュー行列と射影行列 (Vulkan 用 : 深度 0..1、Y 軸が下向き)。
+	// ビューが 1 つのときは、2 番目にも同じ行列を入れる
+	void SetViewProjection(const glm::mat4 Views[MAX_VIEWS], const glm::mat4 Projections[MAX_VIEWS]);
 
-	// 深度バッファ (スワップチェーンを作り直すたびに設定する)。深度ピラミッドを作り直す
-	bool SetDepthTarget(VkImage depthImage, VkImageView depthView, VkExtent2D extent);
+	// 深度バッファ (ビューごとのレイヤーの配列画像) と、ビューごとのレイヤーの 2D ビュー (nViewCount 個)。
+	// ビューごとの深度ピラミッドを作り直す
+	bool SetDepthTarget(VkImage depthImage, const VkImageView depthViews[MAX_VIEWS], VkExtent2D extent);
 	void ReleaseDepthTarget();
 
 	// 1 フレームの記録 : BeginFrame → Cull(EARLY) → [early のレンダーパス] Draw(EARLY)
@@ -137,7 +147,7 @@ public:
 	bool IsLodEnabled() const;
 	void SetLodEnabled(bool bEnable);
 
-	// 表示の切り替え。位置と大きさはモデルのデータのまま (重なってもよい)
+	// 表示の切り替え。位置と大きさはモデルのデータにシーンの配置 (m_World) を掛けたもの (重なってもよい)
 	bool IsModelLoaded(MDKModelType type) const;
 	bool IsModelVisible(MDKModelType type) const;
 	void SetModelVisible(MDKModelType type, bool bVisible);
@@ -150,12 +160,15 @@ private:
 	VkPipeline m_pipeline;
 	VkBuffer m_uniformBuffer;
 	VkDeviceMemory m_uniformMemory;
+	MDKBuffer m_cullUniformBuffer;				// カリングの視錐台・LOD の視点など (CullUniforms)。SetViewProjection で書き換える
 	VkSampler m_sampler;
 	std::vector<MDKTexture> m_textures;		// 0 番は白 1x1 (テクスチャのないマテリアル用)
 	MDKModel m_models[MDK_MODEL_COUNT];
 	std::basic_string<TCHAR> m_glTFFile;
-	glm::mat4 m_View;
-	glm::mat4 m_Projection;
+	glm::mat4 m_World;						// シーンの配置 (全モデルに掛けるワールド変換)
+	glm::vec4 m_LightPosition;				// ライトの位置 (ワールド座標)
+	glm::mat4 m_Views[MAX_VIEWS];
+	glm::mat4 m_Projections[MAX_VIEWS];
 
 	// 全モデルの頂点 (位置(3), 法線(3), UV(2)) とインデックス。GPU に転送したら捨てる
 	std::vector<float> m_vertexData;
@@ -191,12 +204,12 @@ private:
 	VkSampler m_reduceSampler;					// MAX リダクションのサンプラー
 	VkDescriptorPool m_pyramidPool;				// 深度ピラミッドに関係するデスクリプタセット用 (作り直すたびに破棄する)
 	VkImage m_depthImage;
-	VkImageView m_depthView;
-	VkImage m_pyramidImage;
+	VkImageView m_depthViews[MAX_VIEWS];		// ビューごとのレイヤー
+	VkImage m_pyramidImage;						// ビューごとの深度ピラミッド (レイヤー 0 が左目、1 が右目)
 	VkDeviceMemory m_pyramidMemory;
-	VkImageView m_pyramidView;					// 全ミップ (カリングで読む)
-	std::vector<VkImageView> m_pyramidMipViews;	// ミップごと (作るときに読み書きする)
-	std::vector<VkDescriptorSet> m_reduceSets;
+	VkImageView m_pyramidView;					// 全ミップ・全ビューの配列 (カリングで読む)
+	std::vector<VkImageView> m_pyramidMipViews;	// ミップとビューごと (ミップ * nViewCount + ビュー。作るときに読み書きする)
+	std::vector<VkDescriptorSet> m_reduceSets;	// m_pyramidMipViews と同じ並び
 	uint32_t m_nPyramidWidth;
 	uint32_t m_nPyramidHeight;
 	uint32_t m_nPyramidLevels;
@@ -223,4 +236,4 @@ private:
 	void EndOneTimeCommands(VkCommandBuffer commandBuffer);
 };
 
-#endif //MDKSCENE_H
+#endif

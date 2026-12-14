@@ -12,9 +12,10 @@ layout(location = 5) flat in vec4 BaseColor;
 layout(location = 0) out vec4 color;
 
 // Values that stay constant for the whole mesh.
+// Same layout as the vertex shader (P and V are per eye).
 layout(binding = 0) uniform SceneUniforms {
-	mat4 P;
-	mat4 V;
+	mat4 P[2];
+	mat4 V[2];
 	vec3 LightPosition_worldspace;
 };
 

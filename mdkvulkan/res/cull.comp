@@ -14,6 +14,18 @@
 // not drawn (frustum culling, as in the computecullandlod sample of Sascha Willems'
 // Vulkan examples).
 //
+// The scene is drawn with multiview, with one view (a window) or two views (the eyes of
+// an HMD). With one view, the second view in CullUniforms holds the same matrices as the
+// first, so the frustum and the LOD use that view.
+//
+// Both eyes are drawn at once with multiview, so one result must serve both eyes:
+// frustum culling uses one frustum that contains the frusta of both eyes (built on the
+// CPU, see ComputeCullFrustum in mdkscene.cpp), and the LOD is selected by the distance
+// from the midpoint of the eyes, so that both eyes always draw the same LOD level.
+// Occlusion culling builds one depth pyramid for each eye (a 2-layer array), and an
+// object is culled only when it is hidden from both eyes (occluded, or outside the
+// screen of that eye).
+//
 // Objects with the same geometry (and texture) share one VkDrawIndexedIndirectCommand
 // and are drawn as instances of it. The CPU fills the commands with instanceCount = 0
 // before each pass. For each object to draw, this shader adds 1 to instanceCount of its
@@ -64,8 +76,9 @@ layout(std430, binding = 3) buffer Stats {
 	uint statLodSkipped;		// objects not drawn because another LOD level is selected
 };
 
-// Depth pyramid (each texel holds the farthest depth of its area; sampled with a MAX reduction sampler)
-layout(binding = 4) uniform sampler2D depthPyramid;
+// Depth pyramid of each eye (layer 0 : left, 1 : right). Each texel holds the farthest depth
+// of its area; sampled with a MAX reduction sampler
+layout(binding = 4) uniform sampler2DArray depthPyramid;
 
 // Object index for each instance. The early pass uses [0, objectCount),
 // the late pass [objectCount, 2 * objectCount).
@@ -73,12 +86,31 @@ layout(std430, binding = 5) writeonly buffer Instances {
 	uint instanceIds[];
 };
 
+// Values shared by both eyes, written once per frame
+layout(std140, binding = 6) uniform CullUniforms {
+	// Frustum that contains the frusta of both eyes. FrustumView moves a point from world
+	// space to its view space (right-handed, looking down -z). FrustumTan holds the slopes
+	// of its sides (x / distance, y / distance) : left, right, bottom, top (positive outwards).
+	// FrustumDepth : x = near, y = far (distance forward), z = 1 : no test (everything is inside)
+	mat4 FrustumView;
+	vec4 FrustumTan;
+	vec4 FrustumDepth;
+	// xyz : midpoint of the eyes in world space, w : average of P00 * P11 of the eyes
+	vec4 LodEye;
+	// View matrix and projection of each eye for the occlusion test. OcclusionProj :
+	// x = P00, y = P11, z = P20, w = P21 (y up, before the Y flip for Vulkan), so that
+	// NDC x = P00 * (x / d) - P20 and NDC y = P11 * (y / d) - P21 at the distance d.
+	// OcclusionDepth : x = near, y = far, z = number of views (1 or 2)
+	mat4 OcclusionView[2];
+	vec4 OcclusionProj[2];
+	vec4 OcclusionDepth;
+};
+
+#define znear OcclusionDepth.x
+#define zfar OcclusionDepth.y
+#define viewCount uint(OcclusionDepth.z)
+
 layout(push_constant) uniform CullParams {
-	mat4 View;
-	float P00;			// Projection[0][0]
-	float P11;			// abs(Projection[1][1])
-	float znear;
-	float zfar;
 	float pyramidWidth;
 	float pyramidHeight;
 	uint objectCount;
@@ -93,16 +125,18 @@ layout(push_constant) uniform CullParams {
 // the projected area of the sphere (pi * (r / d)^2, scaled by the projection) divided by
 // the screen area. In NDC the screen is 2 x 2 and the sphere is an ellipse with the radii
 // (r / d) * P00 and (r / d) * P11. Returns a very large value when the camera is inside.
+// d is measured from the midpoint of the eyes, and P00 * P11 is the average of the eyes
+// (the off-center terms of an asymmetric projection move the ellipse but keep its area).
 float screenCoverage(vec4 sphere)
 {
-	vec3 c = (View * vec4(sphere.xyz, 1.0)).xyz;
+	vec3 c = sphere.xyz - LodEye.xyz;
 	float d2 = dot(c, c);
 	float r2 = sphere.w * sphere.w;
 	if (d2 <= r2)
 	{
 		return 3.0e38;
 	}
-	return 3.14159265 * r2 * P00 * P11 / (4.0 * d2);
+	return 3.14159265 * r2 * LodEye.w / (4.0 * d2);
 }
 
 // MSFT_lod: LOD level n of a group is drawn when coverages[n] <= coverage < coverages[n - 1]
@@ -122,26 +156,31 @@ bool isLodSelected(ObjectData object)
 	return coverage >= object.Lod.x && (object.Lod.y < 0.0 || coverage < object.Lod.y);
 }
 
-// Sphere against the 6 planes of the view frustum (same test as frustumCheck in
-// computecullandlod). The planes are built in view space (+z forward) from the
-// projection, so only the view matrix is needed to move the sphere there.
+// Sphere against the 6 planes of the frustum that contains both eyes (same test as
+// frustumCheck in computecullandlod). The planes are built in its view space (+z forward)
+// from the slopes of the sides, which may differ on each side (asymmetric field of view).
 // A plane is (n, d) with n pointing inside; a point p is inside when dot(n, p) + d >= 0.
 bool isInFrustum(vec4 sphere)
 {
-	vec3 c = (View * vec4(sphere.xyz, 1.0)).xyz;
+	if (FrustumDepth.z != 0.0)
+	{
+		return true;
+	}
+
+	vec3 c = (FrustumView * vec4(sphere.xyz, 1.0)).xyz;
 	vec4 C = vec4(c.x, c.y, -c.z, 1.0);	// right-handed view space looks down -z
 	float r = sphere.w;
 
-	// Side planes: |x| <= z / P00, |y| <= z / P11 (normalized so that the distance is in world units)
-	float sx = inversesqrt(P00 * P00 + 1.0);
-	float sy = inversesqrt(P11 * P11 + 1.0);
+	// Side planes: -tanLeft * z <= x <= tanRight * z, -tanBottom * z <= y <= tanTop * z
+	// (normalized so that the distance is in world units)
+	vec4 t = FrustumTan;
 	vec4 planes[6] = vec4[6](
-		vec4( P00, 0.0, 1.0, 0.0) * sx,	// left
-		vec4(-P00, 0.0, 1.0, 0.0) * sx,	// right
-		vec4(0.0,  P11, 1.0, 0.0) * sy,	// bottom
-		vec4(0.0, -P11, 1.0, 0.0) * sy,	// top
-		vec4(0.0, 0.0,  1.0, -znear),	// near
-		vec4(0.0, 0.0, -1.0,  zfar)		// far
+		vec4( 1.0, 0.0, t.x, 0.0) * inversesqrt(1.0 + t.x * t.x),	// left
+		vec4(-1.0, 0.0, t.y, 0.0) * inversesqrt(1.0 + t.y * t.y),	// right
+		vec4(0.0,  1.0, t.z, 0.0) * inversesqrt(1.0 + t.z * t.z),	// bottom
+		vec4(0.0, -1.0, t.w, 0.0) * inversesqrt(1.0 + t.w * t.w),	// top
+		vec4(0.0, 0.0,  1.0, -FrustumDepth.x),	// near
+		vec4(0.0, 0.0, -1.0,  FrustumDepth.y)	// far
 	);
 
 	for (int i = 0; i < 6; i++)
@@ -157,7 +196,9 @@ bool isInFrustum(vec4 sphere)
 // 2D Polyhedral Bounds of a Clipped, Perspective-Projected 3D Sphere (Mara & McGuire 2013),
 // as used in niagara. C is in view space with +z pointing forward.
 // Returns the bounds in texture coordinates (0..1, y down).
-void projectSphere(vec3 C, float r, out vec4 aabb)
+// proj is OcclusionProj of the eye (the off-center terms P20, P21 move the bounds for an
+// asymmetric field of view).
+void projectSphere(vec3 C, float r, vec4 proj, out vec4 aabb)
 {
 	vec3 cr = C * r;
 	float czr2 = C.z * C.z - r * r;
@@ -170,32 +211,44 @@ void projectSphere(vec3 C, float r, out vec4 aabb)
 	float miny = (vy * C.y - cr.z) / (vy * C.z + cr.y);
 	float maxy = (vy * C.y + cr.z) / (vy * C.z - cr.y);
 
-	aabb = vec4(minx * P00, miny * P11, maxx * P00, maxy * P11);
+	aabb = vec4(minx, miny, maxx, maxy) * proj.xyxy - proj.zwzw;
 	// NDC (y up) -> texture coordinates (y down)
 	aabb = aabb.xwzy * vec4(0.5, -0.5, 0.5, -0.5) + vec4(0.5);
 }
 
-bool isOccluded(vec4 sphere)
+// true when the sphere cannot be seen from the eye: it is behind the depth pyramid of
+// that eye, or entirely outside the screen of that eye.
+// With one view, a sphere outside the screen (or behind the near plane) is not culled
+// here (that is the job of frustum culling), as before multiview was used.
+bool isHiddenFromEye(vec4 sphere, uint eye)
 {
-	vec3 c = (View * vec4(sphere.xyz, 1.0)).xyz;
+	bool outsideIsHidden = viewCount > 1u;
+
+	vec3 c = (OcclusionView[eye] * vec4(sphere.xyz, 1.0)).xyz;
 	vec3 C = vec3(c.x, c.y, -c.z);		// right-handed view space looks down -z
 	float r = sphere.w;
 
-	// The sphere crosses the near plane (or is behind the camera): cannot be tested
+	// Entirely in front of the near plane is needed for the test. A sphere that crosses
+	// the near plane cannot be tested (treated as visible); one entirely behind the
+	// near plane is not seen by this eye.
+	if (C.z + r < znear)
+	{
+		return outsideIsHidden;
+	}
 	if (C.z - r < znear)
 	{
 		return false;
 	}
 
 	vec4 aabb;
-	projectSphere(C, r, aabb);
+	projectSphere(C, r, OcclusionProj[eye], aabb);
 
-	// Only the part on the screen matters. Off-screen objects are not culled here
-	// (that is the job of frustum culling).
+	// Only the part on the screen matters. Entirely off the screen of this eye : not seen
+	// by this eye (it may still be seen by the other eye).
 	aabb = clamp(aabb, vec4(0.0), vec4(1.0));
 	if (aabb.x >= aabb.z || aabb.y >= aabb.w)
 	{
-		return false;
+		return outsideIsHidden;
 	}
 
 	// Choose the mip level where the rectangle is at most 2x2 texels, and read the
@@ -203,13 +256,19 @@ bool isOccluded(vec4 sphere)
 	float width = (aabb.z - aabb.x) * pyramidWidth;
 	float height = (aabb.w - aabb.y) * pyramidHeight;
 	float level = floor(log2(max(width, height)));
-	float depth = textureLod(depthPyramid, (aabb.xy + aabb.zw) * 0.5, level).x;
+	float depth = textureLod(depthPyramid, vec3((aabb.xy + aabb.zw) * 0.5, float(eye)), level).x;
 
 	// Depth of the nearest point of the sphere (perspectiveRH_ZO : 0 at near, 1 at far)
 	float d = C.z - r;
 	float depthSphere = zfar * (d - znear) / (d * (zfar - znear));
 
 	return depthSphere > depth;
+}
+
+// Occluded when hidden from every view (one visibility result is used by both eyes)
+bool isOccluded(vec4 sphere)
+{
+	return isHiddenFromEye(sphere, 0u) && (viewCount < 2u || isHiddenFromEye(sphere, 1u));
 }
 
 void main()

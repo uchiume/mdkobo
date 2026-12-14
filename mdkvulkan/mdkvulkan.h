@@ -10,7 +10,15 @@
 #include <tchar.h>
 #include <stdint.h>
 
-// mdkobo は Vulkan に依存しないので、DLL の境界では Vulkan、glm、STL の型を使わない。
+// mdkobo (ウィンドウに描くビューア) と mdkvr (VR ビューア) で共通の Vulkan の描画 DLL。
+//   ウィンドウ : Init → Draw (毎フレーム) → Term。1 つの視点で描いてウィンドウに表示する
+//   VR         : InitStereo → ... → DrawStereo (毎フレーム) → WaitIdle → Term。両目を multiview で
+//                1 回で描き、OpenXR の swapchain にコピーして、コンパニオンウィンドウにも表示する
+// どちらも同じシーン (CMDKScene) を、multiview のレンダーパス (ビューが 1 つ、または 2 つ) で描く。
+//
+// アプリは Vulkan の関数を呼ばないので、DLL の境界では Vulkan、glm、STL の型を使わない。
+// Vulkan のハンドルは VkInstance、VkPhysicalDevice、VkDevice を void*、VkImage を uint64_t、
+// VkFormat を int64_t (OpenXR の swapchain の形式と同じ) で渡す。
 // Vulkan のオブジェクトは mdkvulkan.cpp の中の MDKVulkanState が持つ。
 
 // Draw の結果
@@ -21,7 +29,39 @@ enum MDKDrawResult
 	MDK_DRAW_MINIMIZED,			// 最小化中で描けない
 };
 
-// 前のフレームの描画の統計 (タイトルバーに表示する)
+// 両目 (multiview で 1 回で描く)。レイヤー 0 が左目、1 が右目
+static const uint32_t MDK_EYE_COUNT = 2;
+
+// Vulkan の関数ポインタ (vkGetInstanceProcAddr を渡すのに使う)
+typedef void (*MDK_PFN_VOID)(void);
+
+// Vulkan のインスタンスとデバイスの作り方。
+// OpenXR (XR_KHR_vulkan_enable2) ではランタイムが必要な拡張を加えて作るので、mdkvr が実装して InitStereo に渡す。
+// InitStereo に NULL を渡すと、DLL が vkCreateInstance / vkCreateDevice で作る (Emulation)。
+// エラーは実装側で表示して false を返す
+class IMDKVulkanCreator
+{
+public:
+	virtual ~IMDKVulkanCreator() {}
+	// pCreateInfo : const VkInstanceCreateInfo*。*ppInstance に VkInstance を返す
+	virtual bool CreateVulkanInstance(const void* pCreateInfo, MDK_PFN_VOID pfnGetInstanceProcAddr, void** ppInstance) = 0;
+	// *ppPhysicalDevice に使う GPU (VkPhysicalDevice) を返す
+	virtual bool GetVulkanPhysicalDevice(void* pInstance, void** ppPhysicalDevice) = 0;
+	// pCreateInfo : const VkDeviceCreateInfo*。*ppDevice に VkDevice を返す
+	virtual bool CreateVulkanDevice(void* pPhysicalDevice, const void* pCreateInfo, MDK_PFN_VOID pfnGetInstanceProcAddr, void** ppDevice) = 0;
+};
+
+// OpenXR のセッションに渡す Vulkan のオブジェクト (XrGraphicsBindingVulkan2KHR の中身)
+struct MDKGraphicsBinding
+{
+	void* pInstance;					// VkInstance
+	void* pPhysicalDevice;				// VkPhysicalDevice
+	void* pDevice;						// VkDevice
+	uint32_t nQueueFamily;
+	uint32_t nQueueIndex;
+};
+
+// 前のフレームの描画の統計
 struct MDKRenderStats
 {
 	uint32_t nObjects;					// 物体の数
@@ -41,21 +81,65 @@ public:
 	virtual ~CMDKVulkan();
 	static CMDKVulkan* GetInstance();
 
+	// シーンの配置 (全モデルに掛けるワールド変換。glm::mat4 と同じ列優先の 16 個の float) とライトの位置 (ワールド座標)。
+	// シーンを読み込む前 (Init、SetupStereoRenderTargets の前) に呼ぶ。呼ばなければ単位行列と (4, 4, -4)
+	void SetSceneTransform(const float* pWorld);
+	void SetLightPosition(float x, float y, float z);
+
+	//-------------------------------------------------------------------------
+	// ウィンドウ (mdkobo)
+	//-------------------------------------------------------------------------
 	// hWnd に描く。pszFile は表示する glTF ファイル (空なら立方体だけ)。
 	// nMode が 0 のときはリソースの立方体を表示しない
 	bool Init(HWND hWnd, const TCHAR* pszFile, int nMode);
-	void Term();
-
 	// 1 フレームを描いて表示する。行列は glm::mat4 と同じ列優先の 16 個の float
 	// (投影行列は Vulkan 用 : 深度 0..1、Y 軸が下向き)
 	MDKDrawResult Draw(const float* pView, const float* pProjection);
 
-	void GetStats(MDKRenderStats* pStats) const;
-
-	// 垂直同期 ON : FIFO、OFF : MAILBOX > IMMEDIATE > FIFO の順に使えるもの
+	// 垂直同期 ON : FIFO、OFF : MAILBOX > IMMEDIATE > FIFO の順に使えるもの (VR ではコンパニオンウィンドウの表示)
 	bool IsVSyncEnabled() const;
 	void SetVSync(bool bEnable);
 	const TCHAR* GetPresentModeName() const;
+
+	//-------------------------------------------------------------------------
+	// VR (mdkvr)
+	//-------------------------------------------------------------------------
+	// 初期化の順 : InitStereo → (OpenXR のセッション作成) → SelectSwapchainFormat → SetupStereoRenderTargets
+	//             → (OpenXR の swapchain 作成) → SetEyeSwapchainImages
+	// hWnd はコンパニオンウィンドウ。pszFile は表示する glTF ファイル (空なら立方体だけ)。
+	// pCreator が NULL なら Vulkan のインスタンスとデバイスを直接作る。
+	// nMinApiVersion は Vulkan の最低バージョン (VK_MAKE_API_VERSION の値。multiview のため 1.1 以上にする)。
+	// bVSync が true ならコンパニオンウィンドウの表示で vsync を待つ (Emulation でループの速さを抑える)。
+	// false なら待たない (フレームの同期は xrWaitFrame で取る)
+	bool InitStereo(HWND hWnd, const TCHAR* pszFile, IMDKVulkanCreator* pCreator, uint32_t nMinApiVersion, bool bVSync);
+
+	// OpenXR のセッションを作るときに渡す
+	void GetGraphicsBinding(MDKGraphicsBinding* pBinding) const;
+
+	// 目の画像の形式を選ぶ。pFormats は OpenXR の swapchain が使える形式 (VkFormat)。選んだ形式を返す (無ければ 0)。
+	// pFormats が NULL のとき (Emulation) は目の swapchain を使わないので、描画用の形式だけ決める
+	int64_t SelectSwapchainFormat(const int64_t* pFormats, uint32_t nCount);
+	// 片目 nWidth x nHeight の描画先を作り、シーン (立方体と glTF) を読み込み、コンパニオンウィンドウの swapchain を作る
+	bool SetupStereoRenderTargets(uint32_t nWidth, uint32_t nHeight);
+	// 目 nEye の OpenXR swapchain の画像 (VkImage)。描いた目の画像をここにコピーする (Emulation では呼ばない)
+	bool SetEyeSwapchainImages(uint32_t nEye, const uint64_t* pImages, uint32_t nCount);
+
+	// 前のフレームの GPU 処理を待ってから、両目を描いて目の swapchain image にコピーし、コンパニオンウィンドウに表示する。
+	// pViews, pProjections : 両目分の行列 (glm::mat4 と同じ列優先の 16 個の float を、左目、右目の順に 2 つ)。
+	//   投影行列は Vulkan 用 (深度 0..1、Y 軸が下向き)。NULL ならこのフレームは目を描かない
+	// pnEyeImageIndex : 目ごとの、コピー先の swapchain image の番号 (NULL ならコピーしない)
+	// 戻り値 : 目を描いたら true
+	bool DrawStereo(const float* pViews, const float* pProjections, const uint32_t* pnEyeImageIndex);
+
+	//-------------------------------------------------------------------------
+	// 共通
+	//-------------------------------------------------------------------------
+	// 終了の順 (VR) : WaitIdle → (OpenXR の swapchain とセッションの破棄) → Term → (XrInstance の破棄)
+	void WaitIdle();
+	void Term();
+
+	// 前のフレームのカリングの結果 (Draw / DrawStereo の中でフェンスを待った後に取り出した値)
+	void GetStats(MDKRenderStats* pStats) const;
 
 	bool IsOcclusionCullingSupported() const;
 	bool IsOcclusionCullingEnabled() const;
@@ -72,13 +156,20 @@ private:
 	CMDKVulkan(const CMDKVulkan&) = delete;
 	CMDKVulkan& operator=(const CMDKVulkan&) = delete;
 
-	bool InitVulkan();
+	bool InitVulkan(IMDKVulkanCreator* pCreator, uint32_t nMinApiVersion);
 	void TermVulkan();
+	bool CreateRenderPass();
+	bool CreateFrameBuffer();
+	void DeleteFrameBuffer();
+	bool LoadScene();
 	bool CreateSwapchain();
 	void DestroySwapchain();
 	void RecreateSwapchain();
-	uint32_t FindMemoryType(uint32_t nTypeBits, uint32_t properties);
-	int ChoosePresentMode();
+	void RenderTargets(const float* pViews, const float* pProjections, uint32_t nWindowImageIndex);
+	void CopyEyeToSwapchain(uint32_t nEye, uint32_t nImageIndex);
+	void RenderWindow(uint32_t nImageIndex);
+	void SubmitAndPresent(bool bWindow, uint32_t nImageIndex);
+	bool ShowError(const char* pszMessage);
 
 	MDKVulkanState* m_p;
 };

@@ -35,6 +35,7 @@ struct MDKVulkanState
 	bool m_bMultiDrawIndirect = false;
 	uint32_t m_nMaxDrawIndirectCount = 1;
 	bool m_bSamplerMinMax = false;
+	bool m_bMemoryBudget = false;						// VK_EXT_memory_budget (VRAM に入らない頂点・インデックスはメインメモリに置く判断に使う)
 	bool m_bTextureCompressionBC = false;				// DDS (DXT1, DXT3, DXT5) のテクスチャを圧縮したまま使える
 	VkCommandPool m_commandPool = VK_NULL_HANDLE;
 	VkCommandBuffer m_commandBuffer = VK_NULL_HANDLE;
@@ -682,6 +683,14 @@ bool CMDKVulkan::InitVulkan(IMDKVulkanCreator* pCreator, uint32_t nMinApiVersion
 	{
 		deviceExtensions.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
 	}
+	// VRAM の予算と使用量 (VK_EXT_memory_budget)。使えれば、頂点・インデックスのバッファを VRAM に置けるかを予算で判断する
+	m_p->m_bMemoryBudget = std::any_of(extensions.begin(), extensions.end(), [](const VkExtensionProperties& extension) {
+		return strcmp(extension.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+	});
+	if (m_p->m_bMemoryBudget)
+	{
+		deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+	}
 	VkPhysicalDeviceMultiviewFeatures enableMultiview = {};
 	enableMultiview.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
 	enableMultiview.multiview = VK_TRUE;
@@ -1039,7 +1048,7 @@ void CMDKVulkan::DeleteFrameBuffer()
 bool CMDKVulkan::LoadScene()
 {
 	MDKVulkanContext context = { m_p->m_physicalDevice, m_p->m_device, m_p->m_queue, m_p->m_commandPool, m_p->m_renderPass,
-		m_p->m_nViewCount, m_p->m_bMultiDrawIndirect, m_p->m_nMaxDrawIndirectCount, m_p->m_bSamplerMinMax, m_p->m_bTextureCompressionBC };
+		m_p->m_nViewCount, m_p->m_bMultiDrawIndirect, m_p->m_nMaxDrawIndirectCount, m_p->m_bSamplerMinMax, m_p->m_bTextureCompressionBC, m_p->m_bMemoryBudget };
 	m_p->m_pScene = new CMDKScene();
 	m_p->m_pScene->SetglTFFile(m_p->m_szFile);
 	m_p->m_pScene->SetWorld(m_p->m_World);
@@ -1363,6 +1372,7 @@ void CMDKVulkan::GetStats(MDKRenderStats* pStats) const
 	pStats->nTriangles = stats.nTriangles;
 	pStats->nDrawCalls = stats.nDrawCalls;
 	pStats->nDrawCommands = stats.nDrawCommands;
+	pStats->nHostBufferBytes = stats.nHostBufferBytes;
 }
 
 bool CMDKVulkan::IsOcclusionCullingSupported() const

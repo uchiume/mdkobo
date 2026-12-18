@@ -72,6 +72,7 @@ struct MDKRenderStats
 	uint32_t nTriangles;				// 描いた三角形の数
 	uint32_t nDrawCalls;				// インスタンスが 1 つ以上あった間接描画コマンドの数
 	uint32_t nDrawCommands;				// 1 パスの間接描画コマンドの数
+	unsigned long long nHostBufferBytes;	// VRAM に入らず、メインメモリに置いた頂点・インデックスのバッファの大きさ (バイト。0 なら全て VRAM)
 };
 
 struct MDKVulkanState;

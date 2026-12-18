@@ -67,8 +67,8 @@ IDR_DEPTHREDUCE_CSHADER RCDATA                  "depthreduce.comp.spv"
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,0,7,0
- PRODUCTVERSION 0,0,7,0
+ FILEVERSION 0,0,8,0
+ PRODUCTVERSION 0,0,8,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -85,12 +85,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "matsuda.dkobo"
             VALUE "FileDescription", "Vulkan renderer for mdkobo and mdkvr"
-            VALUE "FileVersion", "0.0.7.0"
+            VALUE "FileVersion", "0.0.8.0"
             VALUE "InternalName", "mdkvulkan.dll"
             VALUE "LegalCopyright", "Copyright (C) 2026"
             VALUE "OriginalFilename", "mdkvulkan.dll"
             VALUE "ProductName", "mdkobo"
-            VALUE "ProductVersion", "0.0.7.0"
+            VALUE "ProductVersion", "0.0.8.0"
         END
     END
     BLOCK "VarFileInfo"

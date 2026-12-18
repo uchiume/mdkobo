@@ -21,6 +21,7 @@ struct MDKVulkanContext
 	uint32_t nMaxDrawIndirectCount;		// 1 回の vkCmdDrawIndexedIndirect で描ける数
 	bool bSamplerMinMax;				// MAX リダクションのサンプラーが使える (オクルージョンカリングに必要)
 	bool bTextureCompressionBC;			// BC1 - BC3 (DDS の DXT1, DXT3, DXT5) のテクスチャが使える
+	bool bMemoryBudget;					// VK_EXT_memory_budget でメモリのヒープごとの予算と使用量が分かる
 };
 
 // 表示するモデルの種類。SetModelVisible で表示を切り替える
@@ -97,6 +98,7 @@ struct MDKCullStats
 	uint32_t nTriangles;				// 描いた三角形の数
 	uint32_t nDrawCommands;				// 1 パスの間接描画コマンドの数 (= 形状とテクスチャの組み合わせの数)
 	uint32_t nDrawCalls;				// インスタンスが 1 つ以上あった間接描画コマンドの数 (early と late の合計)
+	uint64_t nHostBufferBytes;			// VRAM に入らず、メインメモリに置いた頂点・インデックスのバッファの大きさ (バイト)
 };
 
 class CMDKScene
@@ -187,6 +189,7 @@ private:
 	std::vector<MDKBatch> m_batches;
 	uint32_t m_nObjectCount;
 	uint32_t m_nDrawCount;						// 1 パスの間接描画コマンドの数
+	VkDeviceSize m_nHostBufferBytes;			// VRAM に入らず、メインメモリに置いたバッファの大きさ
 	bool m_bOcclusion;
 	bool m_bFrustum;
 	bool m_bLod;
@@ -231,7 +234,10 @@ private:
 	bool AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescriptorSet);
 	bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, const void* pData, VkBuffer* pBuffer, VkDeviceMemory* pMemory);
 	bool CreateDeviceLocalBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* pData, VkBuffer* pBuffer, VkDeviceMemory* pMemory);
+	bool CreateGeometryBuffer(const char* pszName, VkDeviceSize size, VkBufferUsageFlags usage, const void* pData, MDKBuffer* pBuffer);
+	bool HasDeviceLocalBudget(uint32_t nMemoryType, VkDeviceSize size);
 	uint32_t FindMemoryType(uint32_t nTypeBits, VkMemoryPropertyFlags properties);
+	bool FindMemoryTypeIndex(uint32_t nTypeBits, VkMemoryPropertyFlags properties, uint32_t* pnIndex);
 	VkCommandBuffer BeginOneTimeCommands();
 	void EndOneTimeCommands(VkCommandBuffer commandBuffer);
 };

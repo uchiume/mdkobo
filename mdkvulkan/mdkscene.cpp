@@ -244,6 +244,7 @@ CMDKScene::CMDKScene()
 	, m_pStats(NULL)
 	, m_nObjectCount(0)
 	, m_nDrawCount(0)
+	, m_nHostBufferBytes(0)
 	// オクルージョンカリングは VK_EXT_sampler_filter_minmax があるときだけ ON にする (Init で決める)
 	, m_bOcclusion(false)
 	, m_bFrustum(true)
@@ -477,6 +478,7 @@ void CMDKScene::GetCullStats(MDKCullStats* pStats) const
 	memset(pStats, 0, sizeof(*pStats));
 	pStats->nObjects = m_nObjectCount;
 	pStats->nDrawCommands = m_nDrawCount;
+	pStats->nHostBufferBytes = m_nHostBufferBytes;
 	if (m_pStats != NULL)
 	{
 		const GPUCullStats* pGPU = (const GPUCullStats*)m_pStats;
@@ -661,6 +663,135 @@ bool CMDKScene::CreateDeviceLocalBuffer(VkDeviceSize size, VkBufferUsageFlags us
 	vkDestroyBuffer(m_context.device, stagingBuffer, NULL);
 	vkFreeMemory(m_context.device, stagingMemory, NULL);
 	return bResult;
+}
+
+// 描画で読む大きなバッファ (頂点・インデックス) を作る。VRAM (DEVICE_LOCAL) に置ければステージングバッファ経由でコピーし、
+// VRAM が足りなければメインメモリ (HOST_VISIBLE) に置いて直接書き込む。GPU はメインメモリのバッファも PCIe 経由で読めるので、
+// 描画の処理は同じでよい (VRAM より遅くなる)。
+// VRAM に置けるかは VK_EXT_memory_budget の予算で判断する。Windows では予算を超えても確保に成功することがあるが、
+// そのときはドライバーが VRAM とメインメモリの間でメモリを退避させるので、かえって遅くなったりカクついたりする
+bool CMDKScene::CreateGeometryBuffer(const char* pszName, VkDeviceSize size, VkBufferUsageFlags usage, const void* pData, MDKBuffer* pBuffer)
+{
+	VkDevice device = m_context.device;
+	char szLog[256];
+
+	VkBufferCreateInfo bufferInfo = {};
+	bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bufferInfo.size = size;
+	bufferInfo.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(device, &bufferInfo, NULL, &pBuffer->buffer) != VK_SUCCESS)
+	{
+		pBuffer->buffer = VK_NULL_HANDLE;
+		sprintf_s(szLog, "mdkvulkan: failed to create the %s buffer (%.2f GiB)\n", pszName, size / 1073741824.0);
+		::OutputDebugStringA(szLog);
+		return false;
+	}
+	VkMemoryRequirements memReq;
+	vkGetBufferMemoryRequirements(device, pBuffer->buffer, &memReq);
+	VkMemoryAllocateInfo allocInfo = {};
+	allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocInfo.allocationSize = memReq.size;
+
+	// 1. VRAM (予算の中に収まるときだけ)
+	bool bDeviceLocal = false;
+	uint32_t nType = 0;
+	if (FindMemoryTypeIndex(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &nType) && HasDeviceLocalBudget(nType, memReq.size))
+	{
+		allocInfo.memoryTypeIndex = nType;
+		bDeviceLocal = vkAllocateMemory(device, &allocInfo, NULL, &pBuffer->memory) == VK_SUCCESS;
+	}
+	// 2. メインメモリ
+	if (!bDeviceLocal)
+	{
+		pBuffer->memory = VK_NULL_HANDLE;
+		if (!FindMemoryTypeIndex(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &nType))
+		{
+			sprintf_s(szLog, "mdkvulkan: the %s buffer (%.2f GiB) does not fit in VRAM and cannot be placed in main memory\n", pszName, size / 1073741824.0);
+			::OutputDebugStringA(szLog);
+			return false;
+		}
+		allocInfo.memoryTypeIndex = nType;
+		if (vkAllocateMemory(device, &allocInfo, NULL, &pBuffer->memory) != VK_SUCCESS)
+		{
+			pBuffer->memory = VK_NULL_HANDLE;
+			sprintf_s(szLog, "mdkvulkan: failed to allocate the %s buffer (%.2f GiB) in VRAM and main memory\n", pszName, size / 1073741824.0);
+			::OutputDebugStringA(szLog);
+			return false;
+		}
+	}
+	if (vkBindBufferMemory(device, pBuffer->buffer, pBuffer->memory, 0) != VK_SUCCESS)
+	{
+		return false;
+	}
+
+	if (bDeviceLocal)
+	{
+		// ステージングバッファ経由でコピーする
+		VkBuffer stagingBuffer = VK_NULL_HANDLE;
+		VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+		bool bResult = CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, pData, &stagingBuffer, &stagingMemory);
+		if (bResult)
+		{
+			VkCommandBuffer commandBuffer = BeginOneTimeCommands();
+			VkBufferCopy region = { 0, 0, size };
+			vkCmdCopyBuffer(commandBuffer, stagingBuffer, pBuffer->buffer, 1, &region);
+			EndOneTimeCommands(commandBuffer);
+		}
+		vkDestroyBuffer(device, stagingBuffer, NULL);
+		vkFreeMemory(device, stagingMemory, NULL);
+		if (!bResult)
+		{
+			return false;
+		}
+	}
+	else
+	{
+		// メインメモリなので直接書き込む
+		void* pMapped = NULL;
+		if (vkMapMemory(device, pBuffer->memory, 0, size, 0, &pMapped) != VK_SUCCESS)
+		{
+			return false;
+		}
+		memcpy(pMapped, pData, (size_t)size);
+		vkUnmapMemory(device, pBuffer->memory);
+		m_nHostBufferBytes += size;
+	}
+
+	sprintf_s(szLog, "mdkvulkan: %s buffer %.3f GiB in %s\n", pszName, size / 1073741824.0, bDeviceLocal ? "VRAM" : "main memory");
+	::OutputDebugStringA(szLog);
+	return true;
+}
+
+// nMemoryType のメモリ (VRAM) に size を確保しても予算の中に収まるか。
+// 予算は他のプロセスの使用量も考えてドライバーが決めた、このプロセスが使える量。後で作る深度ピラミッドなどの分を残しておく。
+// VK_EXT_memory_budget が使えなければ分からないので true を返す (確保に失敗したらメインメモリに置く)
+bool CMDKScene::HasDeviceLocalBudget(uint32_t nMemoryType, VkDeviceSize size)
+{
+	if (!m_context.bMemoryBudget)
+	{
+		return true;
+	}
+	const VkDeviceSize RESERVE = 128ull * 1024 * 1024;
+
+	VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
+	budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+	VkPhysicalDeviceMemoryProperties2 properties = {};
+	properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+	properties.pNext = &budget;
+	vkGetPhysicalDeviceMemoryProperties2(m_context.physicalDevice, &properties);
+
+	const uint32_t nHeap = properties.memoryProperties.memoryTypes[nMemoryType].heapIndex;
+	const VkDeviceSize nUsage = budget.heapUsage[nHeap];
+	const VkDeviceSize nBudget = budget.heapBudget[nHeap];
+	const bool bFits = nUsage + size + RESERVE <= nBudget;
+
+	char szLog[256];
+	sprintf_s(szLog, "mdkvulkan: VRAM heap %u: budget %.3f GiB, used %.3f GiB, request %.3f GiB -> %s\n", nHeap,
+		nBudget / 1073741824.0, nUsage / 1073741824.0, size / 1073741824.0, bFits ? "fits" : "does not fit");
+	::OutputDebugStringA(szLog);
+	return bFits;
 }
 
 void CMDKScene::DestroyBuffer(MDKBuffer* pBuffer)
@@ -1043,21 +1174,16 @@ bool CMDKScene::BuildGPUScene()
 		templates.push_back(late);
 	}
 
-	// GPU が毎フレーム読むものは GPU 専用のメモリに置く
-	if (!CreateDeviceLocalBuffer(m_vertexData.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, m_vertexData.data(),
-			&m_vertexBuffer.buffer, &m_vertexBuffer.memory)
-		|| !CreateDeviceLocalBuffer(m_indexData.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, m_indexData.data(),
-			&m_indexBuffer.buffer, &m_indexBuffer.memory)
-		|| !CreateDeviceLocalBuffer(objects.size() * sizeof(GPUObject), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, objects.data(),
+	// GPU が毎フレーム読むものは GPU 専用のメモリ (VRAM) に置く。
+	// 小さくて GPU が毎フレーム読み書きするバッファ (物体データ、間接描画コマンド、インスタンス、可視判定) を先に作って VRAM を確保し、
+	// 大きな頂点とインデックスのバッファは最後に作る (VRAM が足りなければメインメモリに置く。CreateGeometryBuffer)
+	if (!CreateDeviceLocalBuffer(objects.size() * sizeof(GPUObject), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, objects.data(),
 			&m_objectBuffer.buffer, &m_objectBuffer.memory)
 		|| !CreateDeviceLocalBuffer(templates.size() * sizeof(VkDrawIndexedIndirectCommand), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, templates.data(),
 			&m_drawTemplateBuffer.buffer, &m_drawTemplateBuffer.memory))
 	{
 		return false;
 	}
-	// CPU 側のコピーはもう要らない
-	std::vector<float>().swap(m_vertexData);
-	std::vector<uint32_t>().swap(m_indexData);
 
 	// 間接描画コマンドは毎フレーム、カリングの前にコピー元からコピーし、カリングの compute シェーダーが instanceCount を数える
 	for (int i = 0; i < MDK_PASS_COUNT; i++)
@@ -1085,6 +1211,18 @@ bool CMDKScene::BuildGPUScene()
 	{
 		return false;
 	}
+
+	// 頂点とインデックス。描画で読む量が多い頂点を先に VRAM に置く (両方は入らなければインデックスがメインメモリになる)
+	if (!CreateGeometryBuffer("vertex", m_vertexData.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, m_vertexData.data(), &m_vertexBuffer))
+	{
+		return false;
+	}
+	std::vector<float>().swap(m_vertexData);	// CPU 側のコピーはもう要らない
+	if (!CreateGeometryBuffer("index", m_indexData.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, m_indexData.data(), &m_indexBuffer))
+	{
+		return false;
+	}
+	std::vector<uint32_t>().swap(m_indexData);
 
 	// 統計は CPU から読むので、CPU から見えるメモリに置いて、マップしたままにする
 	GPUCullStats stats = {};
@@ -1424,16 +1562,24 @@ bool CMDKScene::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemo
 
 uint32_t CMDKScene::FindMemoryType(uint32_t nTypeBits, VkMemoryPropertyFlags properties)
 {
+	uint32_t nIndex = 0;
+	return FindMemoryTypeIndex(nTypeBits, properties, &nIndex) ? nIndex : 0;
+}
+
+// nTypeBits の中で properties を全て持つ最初のメモリの種類。なければ false
+bool CMDKScene::FindMemoryTypeIndex(uint32_t nTypeBits, VkMemoryPropertyFlags properties, uint32_t* pnIndex)
+{
 	VkPhysicalDeviceMemoryProperties memProperties;
 	vkGetPhysicalDeviceMemoryProperties(m_context.physicalDevice, &memProperties);
 	for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++)
 	{
-		if ((nTypeBits & (1 << i)) && (memProperties.memoryTypes[i].propertyFlags & properties) == properties)
+		if ((nTypeBits & (1u << i)) && (memProperties.memoryTypes[i].propertyFlags & properties) == properties)
 		{
-			return i;
+			*pnIndex = i;
+			return true;
 		}
 	}
-	return 0;
+	return false;
 }
 
 VkCommandBuffer CMDKScene::BeginOneTimeCommands()
@@ -2011,6 +2157,7 @@ void CMDKScene::Term()
 	m_batches.clear();
 	m_nObjectCount = 0;
 	m_nDrawCount = 0;
+	m_nHostBufferBytes = 0;
 	for (MDKModel& model : m_models)
 	{
 		model.items.clear();

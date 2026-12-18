@@ -20,7 +20,7 @@ It shows a textured cube (glTF format) that is embedded in `mdkgltf.dll` as a re
   - Each node is drawn with its world matrix, and each primitive with its material's base color and base color texture
   - Texture images: PNG (decoded to RGBA with [LodePNG](https://github.com/lvandeve/lodepng)) and DDS (DXT1, DXT3, DXT5, uploaded compressed as BC1, BC2, BC3 with the mipmaps in the file, read in the same way as `loadDDS` in the [opengl-tutorial](https://www.opengl-tutorial.org/beginners-tutorials/tutorial-5-a-textured-cube/)). The format is detected from the image data, so a DDS file can be referenced from `uri`
 - GPU-driven rendering
-  - The vertices and indices of all models are stored in one vertex buffer and one index buffer in device-local memory
+  - The vertices and indices of all models are stored in one vertex buffer and one index buffer in device-local memory (VRAM). If a buffer does not fit in VRAM, it is placed in main memory instead, which the GPU reads over PCIe (see [GPU memory](#gpu-memory))
   - Per-object data (model matrix, base color, bounding sphere, draw command) is stored in a storage buffer
   - Objects with the same geometry are drawn as instances of one indirect draw command (see [Instanced drawing](#instanced-drawing))
   - A compute shader counts the instances of each indirect draw command, and the commands are drawn with one `vkCmdDrawIndexedIndirect` per texture (`multiDrawIndirect`)
@@ -46,6 +46,7 @@ It shows a textured cube (glTF format) that is embedded in `mdkgltf.dll` as a re
 | `multiDrawIndirect` | No | Without it, the indirect draws are issued one at a time |
 | `VK_EXT_sampler_filter_minmax` (for `D32_SFLOAT` and `R32_SFLOAT`) | No | Needed to build the depth pyramid. Without it, occlusion culling is not available (`Occlusion N/A` in the title bar) |
 | `textureCompressionBC` | No | Needed for DDS textures. Without it, DDS textures are drawn white |
+| `VK_EXT_memory_budget` | No | Used to decide whether the vertex and index buffers fit in VRAM. Without it, a buffer is placed in main memory only when the allocation in VRAM fails |
 
 ## Build prerequisites
 
@@ -187,9 +188,19 @@ MDKOBO - 60.0 fps (16.65 ms) - VSync ON (FIFO) - LOD ON, Frustum ON, Occlusion O
 | `649 draws` | Indirect draw commands that drew at least one instance, in the early and late passes together |
 | `743 cmds` | Indirect draw commands in one pass (one for each combination of geometry and texture) |
 | `0.36M tris` | Triangles drawn |
+| `1.91 GB of geometry in main memory` | Shown only when the vertex or index buffer did not fit in VRAM: the size of the buffers placed in main memory (see [GPU memory](#gpu-memory)) |
 
 - With vertical sync on, the swapchain uses `FIFO`, so the frame rate is limited to the display's refresh rate.
 - With vertical sync off, the swapchain uses `MAILBOX` if available, otherwise `IMMEDIATE` (which may show tearing), so the frame rate shows how fast the scene can be drawn. The CPU and GPU then run at full load, so turn vertical sync back on when you finish measuring.
+
+### GPU memory
+
+The small buffers that the GPU reads and writes every frame (object data, indirect draw commands, instance lists, visibility) are created first in VRAM. Then the vertex buffer and the index buffer are created, in this order, each in VRAM if it fits:
+
+- With `VK_EXT_memory_budget`, a buffer is placed in VRAM only if the heap's current usage plus the buffer plus 128 MiB (kept for the depth pyramid and other later allocations) stays within the budget reported by the driver. On Windows an allocation above the budget may still succeed, but the driver then moves memory between VRAM and main memory, which is slower and causes stutters.
+- Otherwise the buffer is placed in host-visible main memory and written directly (no staging copy). The GPU reads it over PCIe, so drawing is slower than from VRAM, but large models can be shown on GPUs with little VRAM.
+
+For example, a model with 64 million vertices needs a 1.91 GiB vertex buffer (32 bytes per vertex) and does not fit in a 2 GB GPU; it is then drawn with the vertex buffer in main memory and the index buffer in VRAM. Where each buffer was placed is written to the debugger output (`OutputDebugString`), together with the VRAM budget and usage.
 
 ### Level of detail (MSFT_lod)
 

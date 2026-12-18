@@ -298,6 +298,12 @@ void CMDKView::UpdateFrameRate()
 			m_nFrames / dElapsed, dElapsed * 1000.0 / m_nFrames, m_pVulkan->IsVSyncEnabled() ? _T("ON") : _T("OFF"), m_pVulkan->GetPresentModeName(),
 			pszLod, pszFrustum, pszOcclusion, stats.nDrawn, stats.nObjects, stats.nLodSkipped, stats.nFrustumCulled, stats.nOccluded,
 			stats.nDrawCalls, stats.nDrawCommands, stats.nTriangles / 1000000.0);
+		if (stats.nHostBufferBytes > 0)
+		{
+			// VRAM に入らなかった頂点・インデックスはメインメモリから読むので、遅くなる
+			size_t nLength = _tcslen(szTitle);
+			_stprintf_s(szTitle + nLength, _countof(szTitle) - nLength, _T(", %.2f GB of geometry in main memory"), stats.nHostBufferBytes / 1073741824.0);
+		}
 		::SetWindowText(m_hWnd, szTitle);
 		m_nFrames = 0;
 		m_fpsStart = now;

@@ -4,10 +4,12 @@ A small Windows viewer that renders 3D models with Win32 and Vulkan.
 
 It shows a textured cube (glTF format) that is embedded in `mdkgltf.dll` as a resource. If you pass a glTF file on the command line, it also shows that model in the same scene. A mode argument hides the built-in cube so that only the glTF model is shown.
 
+This repository also contains [mdkvr](#mdkvr-vr-viewer), a VR viewer built with OpenXR that uses the same Vulkan renderer and glTF loader.
+
 ## Features
 
 - Plain Win32 API and Vulkan 1.1 (no framework)
-- The Vulkan renderer (`mdkvulkan.dll`) is shared with [mdkvr](https://github.com/uchiume/mdkvr), a VR viewer: the sources in `mdkvulkan\` are the same in both repositories. mdkobo uses its window API (`Init` and `Draw`), and mdkvr its VR API (`InitStereo` and `DrawStereo`)
+- The Vulkan renderer (`mdkvulkan.dll`) is shared with [mdkvr](#mdkvr-vr-viewer), the VR viewer in this repository. mdkobo uses its window API (`Init` and `Draw`), and mdkvr its VR API (`InitStereo` and `DrawStereo`)
 - Built-in cube model
   - The model (`Cube.gltf`, `Cube.bin`) and its texture (`Cube.png`; `Cube.dds` is also embedded) are resources of `mdkgltf.dll`, and are loaded with the same glTF loader as files (`CMDKglTF::LoadglTFResource`)
   - The shaders are resources of `mdkvulkan.dll`
@@ -58,19 +60,25 @@ It shows a textured cube (glTF format) that is embedded in `mdkgltf.dll` as a re
 | [LodePNG](https://github.com/lvandeve/lodepng) | Placed in `thirdparty\lodepng` next to this repository (see below). `lodepng.cpp` is compiled into `mdkgltf` |
 | [Microsoft glTF SDK](https://github.com/microsoft/glTF-SDK) | Placed in `glTF-SDK` next to this repository and built for x64 Debug and Release (see below) |
 | [Draco](https://github.com/google/draco) (1.5.9 tested) | Placed in `thirdparty\draco` next to this repository and built for x64 Debug and Release (see below) |
-| [CMake](https://cmake.org/) | Needed to build the glTF SDK and Draco |
+| [OpenXR SDK Source](https://github.com/KhronosGroup/OpenXR-SDK-Source) | Needed only for `mdkvr`. Placed in `OpenXR` next to this repository, with the static loader built for x64 Debug and Release (see below) |
+| [CMake](https://cmake.org/) | Needed to build the glTF SDK, Draco, and the OpenXR loader |
 
 ### Directory layout
 
-GLM, LodePNG, the glTF SDK, and Draco are not included in this repository. Put them next to the repository folder:
+GLM, LodePNG, the glTF SDK, Draco, and the OpenXR SDK are not included in this repository. Put them next to the repository folder:
 
 ```
 any-folder\
 ├─ mdkobo\              <- this repository
 │   ├─ mdkobo.sln
-│   ├─ mdkobo\
-│   ├─ mdkvulkan\
-│   └─ mdkgltf\
+│   ├─ mdkobo\          (the desktop viewer)
+│   ├─ mdkvr\           (the VR viewer)
+│   ├─ mdkvulkan\       (the Vulkan renderer DLL)
+│   └─ mdkgltf\         (the glTF loader DLL)
+├─ OpenXR\
+│   └─ build\
+│       ├─ include\openxr\    (openxr.h, openxr_platform.h)
+│       └─ src\loader\Debug\openxr_loaderd.lib, Release\openxr_loader.lib
 ├─ glTF-SDK\
 │   ├─ GLTFSDK\Inc\
 │   └─ Build\GLTFSDK\Debug\GLTFSDK.lib, Release\GLTFSDK.lib
@@ -110,6 +118,19 @@ cmake --build build --config Debug --target draco
 cmake --build build --config Release --target draco
 ```
 
+### Building the OpenXR loader (mdkvr only)
+
+Build the OpenXR loader as a static library (the default, `DYNAMIC_LOADER=OFF`) into the `OpenXR\build` folder in both Debug and Release:
+
+```bat
+cd any-folder
+git clone https://github.com/KhronosGroup/OpenXR-SDK-Source.git OpenXR
+cd OpenXR
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Debug --target openxr_loader
+cmake --build build --config Release --target openxr_loader
+```
+
 ### Vulkan SDK location
 
 The `mdkvulkan` project uses the Vulkan SDK in the folder given by the `VULKAN_SDK` environment variable (the include files, `vulkan-1.lib`, and `glslc.exe`). The Vulkan SDK installer sets this variable, so usually nothing has to be changed. `mdkobo` itself does not use the Vulkan SDK. In `mdkvulkan\mdkvulkan.vcxproj` it is used as `$(VULKAN_SDK)\Include`, `$(VULKAN_SDK)\Lib`, and `$(VULKAN_SDK)\Bin\glslc.exe`.
@@ -118,7 +139,7 @@ If the variable is not set, the build stops with the error "The VULKAN_SDK envir
 
 ## Building
 
-Open `mdkobo.sln` in Visual Studio and build the `Debug` or `Release` configuration for the `x64` platform. The solution builds `mdkgltf`, `mdkvulkan`, and `mdkobo` in this order, because `mdkobo` depends on `mdkvulkan` and `mdkvulkan` depends on `mdkgltf`.
+Open `mdkobo.sln` in Visual Studio and build the `Debug` or `Release` configuration for the `x64` platform. The solution builds `mdkgltf`, `mdkvulkan`, and then `mdkobo` and `mdkvr`, because `mdkobo` and `mdkvr` depend on `mdkvulkan` and `mdkvulkan` depends on `mdkgltf`.
 
 To build from the command line:
 
@@ -130,9 +151,10 @@ The output is written to `x64\Debug\` or `x64\Release\`:
 
 | File | Contents |
 | --- | --- |
-| `mdkobo.exe` | The viewer |
-| `mdkvulkan.dll` | Vulkan renderer (with the shaders as resources). Keep it in the same folder as `mdkobo.exe` |
-| `mdkgltf.dll` | glTF loader (with the built-in cube as resources). Keep it in the same folder as `mdkobo.exe` |
+| `mdkobo.exe` | The desktop viewer |
+| `mdkvr.exe` | The VR viewer (the OpenXR loader is linked statically) |
+| `mdkvulkan.dll` | Vulkan renderer (with the shaders as resources). Keep it in the same folder as `mdkobo.exe` and `mdkvr.exe` |
+| `mdkgltf.dll` | glTF loader (with the built-in cube as resources). Keep it in the same folder as `mdkobo.exe` and `mdkvr.exe` |
 
 > The x86 (Win32) configurations are not supported.
 
@@ -287,6 +309,61 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkgltf\res\Cube.gltf` / `Cube.bin` | Built-in cube model |
 | `mdkgltf\res\Cube.png` / `Cube.dds` | Built-in cube texture (`Cube.gltf` uses `Cube.png`) |
 
+## mdkvr (VR viewer)
+
+`mdkvr.exe` is a VR viewer built with OpenXR. It shows the same scene as mdkobo (the built-in cube and an optional glTF model) on an HMD, rendered by the same `mdkvulkan.dll` and loaded by the same `mdkgltf.dll`. The OpenXR flow follows the official sample [hello_xr](https://github.com/KhronosGroup/OpenXR-SDK-Source/tree/main/src/tests/hello_xr), but uses only the Win32 API, without the sample's platform and graphics plugin layers.
+
+- Stereo rendering with Vulkan multiview: both eyes are drawn by each draw call into 2-layer images, then submitted to the OpenXR runtime as a projection layer
+- Vulkan instance and device created through `XR_KHR_vulkan_enable2`, on the GPU the runtime selects
+- View updated from the per-eye poses returned by `xrLocateViews` every frame
+- Companion window on the desktop showing the left and right eye images side by side
+- The same GPU-driven rendering as mdkobo, for both eyes:
+  - Occlusion culling with a depth pyramid for each eye. An object is culled only when it is hidden from both eyes
+  - Frustum culling with one frustum that contains the frusta of both eyes (including asymmetric fields of view), because both eyes use one culling result
+  - `MSFT_lod` levels selected from the midpoint of the eyes, so that both eyes draw the same level
+- An emulation mode that runs without an HMD or OpenXR runtime
+
+Not available yet: anti-aliasing (MSAA; the depth pyramids are built from a single-sample depth buffer), and controller rendering and input.
+
+### Requirements
+
+The same GPU features as mdkobo (see [Requirements](#requirements)), and an OpenXR runtime that supports `XR_KHR_vulkan_enable2` (for example SteamVR), set as the active runtime, with a compatible HMD. The runtime and HMD are not needed in emulation mode.
+
+### Running
+
+```bat
+mdkvr.exe [mode] [model.gltf | model.glb]
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `mode` | Omitted or `0`: render to the HMD through OpenXR. Any other value (e.g. `1`): emulation mode, without a VR device |
+| `model.gltf` / `model.glb` | glTF model to show together with the built-in cube. If it is omitted or cannot be loaded, only the cube is shown |
+
+The glTF file is the second argument, so pass a mode before it, for example `mdkvr.exe 1 model.gltf`.
+
+The scene is neither moved nor scaled: the built-in cube (a 2 m cube centered at the origin) and the glTF model are drawn at the position and size stored in the file, in meters, as in mdkobo. With an HMD the origin is the center of the tracking space on the floor, so the cube surrounds you and a model may overlap it.
+
+The `O`, `F`, and `L` keys turn occlusion culling, frustum culling, and LOD switching on or off, as in mdkobo, while the companion window or the emulation window has the focus. The title bar shows the same statistics as mdkobo, without the VSync state, because with an HMD the OpenXR runtime (`xrWaitFrame`) sets the frame rate.
+
+**With an HMD (mode 0):** start your OpenXR runtime, make sure the HMD is detected, and run `mdkvr.exe`. The app uses the `STAGE` reference space (floor at y = 0); if the runtime does not provide it, it falls back to `LOCAL`, shifted down by 1.6 m. If no runtime or HMD is available, the app shows an "OpenXR Error" message and exits.
+
+**Without an HMD (emulation mode):** run `mdkvr.exe 1`. The OpenXR calls are replaced by `*_Emu()` functions in `mdkvview.cpp`, and `mdkvulkan.dll` creates the Vulkan instance and device by itself. The Vulkan rendering is the same as with an HMD:
+
+- Each eye is rendered at 512 x 512
+- The head is at (4, 3, -3) and looks at the origin, the same as the initial view of mdkobo; the eyes are 65 mm apart, with a 90-degree field of view
+- The left and right images are shown side by side in the window, synchronized to the monitor refresh rate
+
+These values are constants at the top of the emulation section in `mdkvview.cpp`.
+
+### Source files
+
+| File | Contents |
+| --- | --- |
+| `mdkvr\mdkvr.cpp` | Entry point (takes the mode and the glTF file name from the command line) and message loop |
+| `mdkvr\mdkvview.cpp` / `.h` | Window, OpenXR instance, session, swapchains and frame loop, eye poses and projection matrices, and emulation mode. It implements `IMDKVulkanCreator` so that `mdkvulkan.dll` creates the Vulkan instance and device through the OpenXR runtime |
+| `mdkvr\mdkvr.rc` / `resource.h` | Resources (icon, version information) |
+
 ## Known limitations
 
 - Materials use only the base color factor and the base color texture (with `TEXCOORD_0`). Metallic, roughness, normal, occlusion, and emissive maps and alpha are ignored.
@@ -302,4 +379,4 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE). Some parts are based on code from [opengl-tutorial.org](https://www.opengl-tutorial.org/) and [niagara](https://github.com/zeux/niagara); see [LICENSE](LICENSE) for details. The Microsoft glTF SDK is used under the MIT License and is not included in this repository.
+This project is licensed under the [MIT License](LICENSE). Some parts are based on code from [opengl-tutorial.org](https://www.opengl-tutorial.org/) and [niagara](https://github.com/zeux/niagara); see [LICENSE](LICENSE) for details. The dependencies (Vulkan SDK, GLM, LodePNG, Microsoft glTF SDK, Draco, OpenXR SDK) are not included in this repository; obtain and use them under their own licenses.

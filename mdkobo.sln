@@ -15,6 +15,11 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "mdkvulkan", "mdkvulkan\mdkv
 		{71C66B45-EA46-4472-9D35-35408F113142} = {71C66B45-EA46-4472-9D35-35408F113142}
 	EndProjectSection
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "mdkvr", "mdkvr\mdkvr.vcxproj", "{46DAA67C-8A77-456D-B7C0-4DB48B9A6B5B}"
+	ProjectSection(ProjectDependencies) = postProject
+		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5} = {F90105DD-83D9-4536-ACA3-CBAC8885FCD5}
+	EndProjectSection
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -47,6 +52,14 @@ Global
 		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Release|x64.Build.0 = Release|x64
 		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Release|x86.ActiveCfg = Release|Win32
 		{F90105DD-83D9-4536-ACA3-CBAC8885FCD5}.Release|x86.Build.0 = Release|Win32
+		{46DAA67C-8A77-456D-B7C0-4DB48B9A6B5B}.Debug|x64.ActiveCfg = Debug|x64
+		{46DAA67C-8A77-456D-B7C0-4DB48B9A6B5B}.Debug|x64.Build.0 = Debug|x64
+		{46DAA67C-8A77-456D-B7C0-4DB48B9A6B5B}.Debug|x86.ActiveCfg = Debug|Win32
+		{46DAA67C-8A77-456D-B7C0-4DB48B9A6B5B}.Debug|x86.Build.0 = Debug|Win32
+		{46DAA67C-8A77-456D-B7C0-4DB48B9A6B5B}.Release|x64.ActiveCfg = Release|x64
+		{46DAA67C-8A77-456D-B7C0-4DB48B9A6B5B}.Release|x64.Build.0 = Release|x64
+		{46DAA67C-8A77-456D-B7C0-4DB48B9A6B5B}.Release|x86.ActiveCfg = Release|Win32
+		{46DAA67C-8A77-456D-B7C0-4DB48B9A6B5B}.Release|x86.Build.0 = Release|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

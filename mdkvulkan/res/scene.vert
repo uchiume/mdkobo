@@ -9,17 +9,18 @@ layout(location = 2) in vec3 vertexNormal_modelspace;
 // Output data ; will be interpolated for each fragment.
 layout(location = 0) out vec2 UV;
 layout(location = 1) out vec3 Position_worldspace;
-layout(location = 2) out vec3 Normal_cameraspace;
-layout(location = 3) out vec3 EyeDirection_cameraspace;
-layout(location = 4) out vec3 LightDirection_cameraspace;
-layout(location = 5) flat out vec4 BaseColor;
+layout(location = 2) out vec3 Normal_worldspace;
+layout(location = 3) out vec3 EyeDirection_worldspace;
+layout(location = 4) flat out vec4 BaseColor;
 
 // Values that stay constant for the whole mesh.
 // P and V are per eye; multiview runs this shader once per eye with gl_ViewIndex = 0 (left) or 1 (right).
 layout(binding = 0) uniform SceneUniforms {
 	mat4 P[2];
 	mat4 V[2];
-	vec3 LightPosition_worldspace;
+	vec4 CameraPosition[2];	// eye position in world space, per eye
+	vec4 AmbientColor;	// rgb : ambient light
+	uint LightCount;	// number of lights in the Lights buffer (scene.frag)
 };
 
 // Per-object data (model matrix, material color, ...).
@@ -56,17 +57,11 @@ void main(){
 	// Position of the vertex, in worldspace : M * position
 	Position_worldspace = (M * vec4(vertexPosition_modelspace,1)).xyz;
 	
-	// Vector that goes from the vertex to the camera, in camera space.
-	// In camera space, the camera is at the origin (0,0,0).
-	vec3 vertexPosition_cameraspace = ( VEye * M * vec4(vertexPosition_modelspace,1)).xyz;
-	EyeDirection_cameraspace = vec3(0,0,0) - vertexPosition_cameraspace;
+	// Vector that goes from the vertex to the camera, in world space
+	EyeDirection_worldspace = CameraPosition[gl_ViewIndex].xyz - Position_worldspace;
 
-	// Vector that goes from the vertex to the light, in camera space. M is omitted because the light is in world space.
-	vec3 LightPosition_cameraspace = ( VEye * vec4(LightPosition_worldspace,1)).xyz;
-	LightDirection_cameraspace = LightPosition_cameraspace + EyeDirection_cameraspace;
-	
-	// Normal of the the vertex, in camera space
-	Normal_cameraspace = mat3(VEye) * (transpose(inverse(mat3(M))) * vertexNormal_modelspace); // Inverse transpose, so that non-uniform scale (glTF nodes) is handled.
+	// Normal of the vertex, in world space. Inverse transpose, so that non-uniform scale (glTF nodes) is handled.
+	Normal_worldspace = transpose(inverse(mat3(M))) * vertexNormal_modelspace;
 	
 	// UV of the vertex. No special space for this one.
 	UV = vertexUV;

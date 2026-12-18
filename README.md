@@ -300,6 +300,7 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkobo\mdkobo.cpp` | Entry point (takes the mode and the glTF file name from the command line) and message loop |
 | `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls (camera), frame rate measurement, and the title bar display. It draws through `CMDKVulkan` and does not use Vulkan itself |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information) |
+| `version.h` | Version number shared by `mdkobo.exe`, `mdkvr.exe`, and `mdkvulkan.dll` |
 | `mdkvulkan\mdkvulkan.cpp` / `.h` | `CMDKVulkan` (DLL, shared with mdkvr): Vulkan device, swapchain (with vertical sync switching), the early and late multiview render passes, and frame recording. The window API (`Init`, `Draw`) draws one view directly into the swapchain images; the VR API (`InitStereo`, `DrawStereo`, used by mdkvr) draws both eyes. The header has no Vulkan types, so that `mdkobo` does not need the Vulkan SDK |
 | `mdkvulkan\mdkscene.cpp` / `.h` | `CMDKScene`: loading the built-in cube and the glTF model (both through `CMDKglTF`) into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid (one for each view), and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
 | `mdkvulkan\mdkvulkan.rc` / `resource.h` | Resources of the DLL (shaders, version information) |
@@ -374,7 +375,7 @@ These values are constants at the top of the emulation section in `mdkvview.cpp`
 - glTF points and lines are not drawn. Animations, skins, morph targets, and cameras are not supported.
 - Models can be shown or hidden only at startup (with the mode argument). There is no key or menu to switch them while running.
 - Texture mipmaps are not generated (DDS textures use the mipmaps in the file).
-- The light is fixed in the code, at (4, 4, -4) and weaker with distance, so models far from the origin are drawn almost only with ambient light.
+- The light is fixed in the code: one directional light (from the upper front in the initial view) and ambient light. The shader also supports point and spot lights with the parameters of `KHR_lights_punctual` (`CMDKVulkan::SetLights`), but lights in glTF files are not read yet.
 - `MSFT_lod` on materials is not supported. `MSFT_lod` on a node inside an LOD level (nested LODs) is ignored, and that node is drawn with its LOD 0.
 - LOD levels switch at the exact screen coverage values, without hysteresis, so an object near a threshold may switch back and forth while the camera moves.
 - Every combination of geometry and texture has its own indirect draw command, and commands whose instances are all culled are issued with `instanceCount = 0`. The commands are not compacted (for example with `vkCmdDrawIndexedIndirectCount`).

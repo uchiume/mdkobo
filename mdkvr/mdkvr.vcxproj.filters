@@ -32,6 +32,9 @@
     <ClInclude Include="resource.h">
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>
+    <ClInclude Include="..\version.h">
+      <Filter>ヘッダー ファイル</Filter>
+    </ClInclude>
     <ClInclude Include="mdkvview.h">
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>

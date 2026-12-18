@@ -155,6 +155,7 @@
     <ClInclude Include="mdkvview.h" />
     <ClInclude Include="pch.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="..\version.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="mdkvr.rc" />

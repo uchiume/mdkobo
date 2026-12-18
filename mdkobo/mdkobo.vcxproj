@@ -154,6 +154,7 @@
     <ClInclude Include="mdkview.h" />
     <ClInclude Include="pch.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="..\version.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="mdkobo.rc" />

@@ -9,6 +9,7 @@
 // Generated from the TEXTINCLUDE 2 resource.
 //
 #include "winres.h"
+#include "../version.h"
 
 /////////////////////////////////////////////////////////////////////////////
 #undef APSTUDIO_READONLY_SYMBOLS
@@ -33,6 +34,7 @@ END
 2 TEXTINCLUDE 
 BEGIN
     "#include ""winres.h""\r\n"
+    "#include ""../version.h""\r\n"
     "\0"
 END
 
@@ -61,8 +63,8 @@ IDI_ICON1               ICON                    "res\\mdkvr.ico"
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,0,8,1
- PRODUCTVERSION 0,0,8,1
+ FILEVERSION MDKOBO_VERSION_MAJOR,MDKOBO_VERSION_MINOR,MDKOBO_VERSION_BUILD,MDKOBO_VERSION_REVISION
+ PRODUCTVERSION MDKOBO_VERSION_MAJOR,MDKOBO_VERSION_MINOR,MDKOBO_VERSION_BUILD,MDKOBO_VERSION_REVISION
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -79,12 +81,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "matsuda.dkobo"
             VALUE "FileDescription", "vr sample"
-            VALUE "FileVersion", "0.0.8.1"
+            VALUE "FileVersion", MDKOBO_VERSION_STRING
             VALUE "InternalName", "mdkvr.exe"
             VALUE "LegalCopyright", "Copyright (C) 2026"
             VALUE "OriginalFilename", "mdkvr.exe"
             VALUE "ProductName", "mdkvr"
-            VALUE "ProductVersion", "0.0.8.1"
+            VALUE "ProductVersion", MDKOBO_VERSION_STRING
         END
     END
     BLOCK "VarFileInfo"

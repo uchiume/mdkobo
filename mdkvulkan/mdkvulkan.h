@@ -75,6 +75,27 @@ struct MDKRenderStats
 	unsigned long long nHostBufferBytes;	// VRAM に入らず、メインメモリに置いた頂点・インデックスのバッファの大きさ (バイト。0 なら全て VRAM)
 };
 
+// ライトの種類。値と各項目の意味は glTF の KHR_lights_punctual に合わせてある
+enum MDKLightType
+{
+	MDK_LIGHT_DIRECTIONAL = 0,
+	MDK_LIGHT_POINT,
+	MDK_LIGHT_SPOT,
+};
+
+// ライト 1 つ分 (ワールド座標)
+struct MDKLight
+{
+	MDKLightType type;
+	float color[3];
+	float intensity;					// point と spot は距離の 2 乗で弱くなる
+	float position[3];					// point, spot
+	float direction[3];					// 光の進む向き (directional, spot)。正規化されていなくてもよい
+	float range;						// 光の届く距離 (point, spot)。0 なら制限なし
+	float innerConeAngle;				// 中心からの角度 (ラジアン、spot)。inner から outer にかけて弱くなる
+	float outerConeAngle;
+};
+
 struct MDKVulkanState;
 
 class MDKVULKAN_API CMDKVulkan {
@@ -82,10 +103,11 @@ public:
 	virtual ~CMDKVulkan();
 	static CMDKVulkan* GetInstance();
 
-	// シーンの配置 (全モデルに掛けるワールド変換。glm::mat4 と同じ列優先の 16 個の float) とライトの位置 (ワールド座標)。
-	// シーンを読み込む前 (Init、SetupStereoRenderTargets の前) に呼ぶ。呼ばなければ単位行列と (4, 4, -4)
+	// シーンの配置 (全モデルに掛けるワールド変換。glm::mat4 と同じ列優先の 16 個の float) とライト。
+	// シーンを読み込む前 (Init、SetupStereoRenderTargets の前) に呼ぶ。
+	// 呼ばなければ単位行列と、デフォルトのディレクショナルライト 1 つ (nCount が 0 のときもデフォルトにする)
 	void SetSceneTransform(const float* pWorld);
-	void SetLightPosition(float x, float y, float z);
+	void SetLights(const MDKLight* pLights, uint32_t nCount);
 
 	//-------------------------------------------------------------------------
 	// ウィンドウ (mdkobo)

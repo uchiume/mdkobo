@@ -19,7 +19,19 @@ struct SceneUniforms
 {
 	glm::mat4 P[CMDKScene::MAX_VIEWS];
 	glm::mat4 V[CMDKScene::MAX_VIEWS];
-	glm::vec4 LightPosition_worldspace;
+	glm::vec4 CameraPosition[CMDKScene::MAX_VIEWS];	// 視点の位置 (ワールド座標)
+	glm::vec4 AmbientColor;
+	uint32_t nLightCount;
+	uint32_t pad[3];
+};
+
+// シェーダーの Light (std430) と同じ並び
+struct GPULight
+{
+	glm::vec4 ColorIntensity;
+	glm::vec4 PositionRange;	// w : 届く距離 (0 なら制限なし)
+	glm::vec4 DirectionType;	// w : MDKLightType
+	glm::vec4 Spot;				// x, y : 円錐の減衰の係数 (cos の角度に掛けて足す)
 };
 
 // シェーダーの ObjectData (std430) と同じ並び。物体 (描画単位) ごとに 1 つ
@@ -77,8 +89,11 @@ struct GPUCullStats
 	uint32_t nLodSkipped;
 };
 
-// ライト位置 (ワールド座標) の初期値。SetLightPosition で変える
-static const glm::vec4 DEFAULT_LIGHT_POSITION(4, 4, -4, 1);
+// デフォルトのライト。mdkobo の初期の視点から見て、手前の上から当たる。
+// 軸に平行な面の明るさがそろって稜線が見えなくならないように、X, Y, Z の成分を変えてある
+static const MDKLight DEFAULT_LIGHT = { MDK_LIGHT_DIRECTIONAL, { 1, 1, 1 }, 1.0f, { 0, 0, 0 }, { -3, -6, 4 }, 0.0f, 0.0f, 0.0f };
+// 環境光。ライトの当たらない面も形が分かる明るさにする
+static const glm::vec4 AMBIENT_COLOR(0.2f, 0.2f, 0.2f, 0.0f);
 static const uint32_t CULL_GROUP_SIZE = 64;			// cull.comp の local_size_x
 static const uint32_t REDUCE_GROUP_SIZE = 16;		// depthreduce.comp の local_size_x, y
 
@@ -233,10 +248,10 @@ CMDKScene::CMDKScene()
 	, m_cullUniformBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_sampler(VK_NULL_HANDLE)
 	, m_World(1.0f)
-	, m_LightPosition(DEFAULT_LIGHT_POSITION)
 	, m_vertexBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_indexBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_objectBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
+	, m_lightBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_drawTemplateBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_instanceBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_visibilityBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
@@ -301,15 +316,21 @@ bool CMDKScene::Init(const MDKVulkanContext& context)
 		return false;
 	}
 	m_bOcclusion = IsOcclusionCullingSupported();
+	if (m_lights.empty())
+	{
+		m_lights.push_back(DEFAULT_LIGHT);
+	}
 
 	// 初期値を書き込んでおく (視点が分かったら SetViewProjection で書き換える)
-	SceneUniforms uniforms;
+	SceneUniforms uniforms = {};
 	for (uint32_t i = 0; i < MAX_VIEWS; i++)
 	{
 		uniforms.P[i] = m_Projections[i];
 		uniforms.V[i] = m_Views[i];
+		uniforms.CameraPosition[i] = glm::inverse(m_Views[i])[3];
 	}
-	uniforms.LightPosition_worldspace = m_LightPosition;
+	uniforms.AmbientColor = AMBIENT_COLOR;
+	uniforms.nLightCount = (uint32_t)m_lights.size();
 	if (!CreateBuffer(sizeof(uniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &uniforms, &m_uniformBuffer, &m_uniformMemory))
 	{
@@ -383,15 +404,17 @@ bool CMDKScene::Init(const MDKVulkanContext& context)
 // GPU がユニフォームバッファを使っていないとき (フェンスを待った後) に呼ぶこと
 void CMDKScene::SetViewProjection(const glm::mat4 Views[MAX_VIEWS], const glm::mat4 Projections[MAX_VIEWS])
 {
-	SceneUniforms uniforms;
+	SceneUniforms uniforms = {};
 	for (uint32_t i = 0; i < MAX_VIEWS; i++)
 	{
 		m_Views[i] = Views[i];
 		m_Projections[i] = Projections[i];
 		uniforms.P[i] = Projections[i];
 		uniforms.V[i] = Views[i];
+		uniforms.CameraPosition[i] = glm::inverse(Views[i])[3];
 	}
-	uniforms.LightPosition_worldspace = m_LightPosition;
+	uniforms.AmbientColor = AMBIENT_COLOR;
+	uniforms.nLightCount = (uint32_t)m_lights.size();
 
 	if (m_uniformMemory == VK_NULL_HANDLE)
 	{
@@ -1226,6 +1249,11 @@ bool CMDKScene::BuildGPUScene()
 		return false;
 	}
 
+	if (!CreateLightBuffer())
+	{
+		return false;
+	}
+
 	// 間接描画コマンドは毎フレーム、カリングの前にコピー元からコピーし、カリングの compute シェーダーが instanceCount を数える
 	for (int i = 0; i < MDK_PASS_COUNT; i++)
 	{
@@ -1275,7 +1303,7 @@ bool CMDKScene::BuildGPUScene()
 		return false;
 	}
 
-	// テクスチャごとのデスクリプタセット (SceneUniforms、テクスチャ、物体データ、インスタンスの物体番号)。
+	// テクスチャごとのデスクリプタセット (SceneUniforms、テクスチャ、物体データ、インスタンスの物体番号、ライト)。
 	// 作れなかったテクスチャ (view がない) は描画単位から使われていないので飛ばす
 	uint32_t nSets = 0;
 	for (const MDKTexture& texture : m_textures)
@@ -1295,6 +1323,29 @@ bool CMDKScene::BuildGPUScene()
 	}
 
 	return true;
+}
+
+// m_lights をシェーダーの Light の並びにして GPU に置く。シェーダーはワールド座標で計算するので、視点が動いても書き換えない
+bool CMDKScene::CreateLightBuffer()
+{
+	std::vector<GPULight> lights;
+	for (const MDKLight& light : m_lights)
+	{
+		GPULight dst = {};
+		dst.ColorIntensity = glm::vec4(glm::make_vec3(light.color), light.intensity);
+		dst.PositionRange = glm::vec4(glm::make_vec3(light.position), light.range);
+		glm::vec3 direction = glm::make_vec3(light.direction);
+		float fLength = glm::length(direction);
+		direction = (fLength > 0.0f) ? direction / fLength : glm::vec3(0.0f, 0.0f, -1.0f);	// glTF のライトの向きは -Z
+		dst.DirectionType = glm::vec4(direction, (float)light.type);
+		// KHR_lights_punctual の円錐の減衰 (inner で 1、outer で 0)
+		float fCosOuter = cosf(light.outerConeAngle);
+		float fScale = 1.0f / (std::max)(0.001f, cosf(light.innerConeAngle) - fCosOuter);
+		dst.Spot = glm::vec4(fScale, -fCosOuter * fScale, 0.0f, 0.0f);
+		lights.push_back(dst);
+	}
+	return CreateDeviceLocalBuffer(lights.size() * sizeof(GPULight), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, lights.data(),
+		&m_lightBuffer.buffer, &m_lightBuffer.memory);
 }
 
 bool CMDKScene::LoadBinary(HINSTANCE hInst, int nResID, char** ppBuf, unsigned int* pnSize)
@@ -1462,8 +1513,9 @@ bool CMDKScene::CreatePipeline(int nVertResID, int nFragResID)
 
 bool CMDKScene::CreateDescriptorSetLayout()
 {
-	// binding 0 : SceneUniforms, binding 1 : myTextureSampler, binding 2 : Objects (物体データ), binding 3 : Instances (インスタンスの物体番号)
-	VkDescriptorSetLayoutBinding bindings[4] = {};
+	// binding 0 : SceneUniforms, binding 1 : myTextureSampler, binding 2 : Objects (物体データ), binding 3 : Instances (インスタンスの物体番号),
+	// binding 4 : Lights (ライト)
+	VkDescriptorSetLayoutBinding bindings[5] = {};
 	bindings[0].binding = 0;
 	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 	bindings[0].descriptorCount = 1;
@@ -1480,10 +1532,14 @@ bool CMDKScene::CreateDescriptorSetLayout()
 	bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	bindings[3].descriptorCount = 1;
 	bindings[3].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+	bindings[4].binding = 4;
+	bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bindings[4].descriptorCount = 1;
+	bindings[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
 	VkDescriptorSetLayoutCreateInfo layoutInfo = {};
 	layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layoutInfo.bindingCount = 4;
+	layoutInfo.bindingCount = 5;
 	layoutInfo.pBindings = bindings;
 	if (vkCreateDescriptorSetLayout(m_context.device, &layoutInfo, NULL, &m_descriptorSetLayout) != VK_SUCCESS)
 	{
@@ -1499,7 +1555,7 @@ bool CMDKScene::CreateDescriptorPool(uint32_t nSets)
 	VkDescriptorPoolSize poolSizes[3] = {
 		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nSets },
 		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nSets },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * nSets },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * nSets },
 	};
 	VkDescriptorPoolCreateInfo poolInfo = {};
 	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -1514,7 +1570,7 @@ bool CMDKScene::CreateDescriptorPool(uint32_t nSets)
 	return true;
 }
 
-// SceneUniforms、view のテクスチャ、物体データ、インスタンスの物体番号を参照するデスクリプタセットを作る
+// SceneUniforms、view のテクスチャ、物体データ、インスタンスの物体番号、ライトを参照するデスクリプタセットを作る
 bool CMDKScene::AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescriptorSet)
 {
 	VkDescriptorSetAllocateInfo allocInfo = {};
@@ -1532,7 +1588,8 @@ bool CMDKScene::AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescri
 	VkDescriptorImageInfo imageInfo = { m_sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	VkDescriptorBufferInfo objectInfo = { m_objectBuffer.buffer, 0, VK_WHOLE_SIZE };
 	VkDescriptorBufferInfo instanceInfo = { m_instanceBuffer.buffer, 0, VK_WHOLE_SIZE };
-	VkWriteDescriptorSet writes[4] = {};
+	VkDescriptorBufferInfo lightInfo = { m_lightBuffer.buffer, 0, VK_WHOLE_SIZE };
+	VkWriteDescriptorSet writes[5] = {};
 	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 	writes[0].dstSet = *pDescriptorSet;
 	writes[0].dstBinding = 0;
@@ -1557,7 +1614,13 @@ bool CMDKScene::AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescri
 	writes[3].descriptorCount = 1;
 	writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	writes[3].pBufferInfo = &instanceInfo;
-	vkUpdateDescriptorSets(m_context.device, 4, writes, 0, NULL);
+	writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[4].dstSet = *pDescriptorSet;
+	writes[4].dstBinding = 4;
+	writes[4].descriptorCount = 1;
+	writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[4].pBufferInfo = &lightInfo;
+	vkUpdateDescriptorSets(m_context.device, 5, writes, 0, NULL);
 
 	return true;
 }
@@ -2128,7 +2191,7 @@ void CMDKScene::Draw(VkCommandBuffer commandBuffer, VkExtent2D extent, MDKRender
 	VkBuffer indirectBuffer = m_indirectBuffers[pass].buffer;
 	for (const MDKBatch& batch : m_batches)
 	{
-		// SceneUniforms, myTextureSampler, Objects and Instances
+		// SceneUniforms, myTextureSampler, Objects, Instances and Lights
 		vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &m_textures[batch.nTexture].descriptorSet, 0, NULL);
 
 		VkDeviceSize nOffset = (VkDeviceSize)batch.nFirstDraw * nStride;
@@ -2187,6 +2250,7 @@ void CMDKScene::Term()
 	DestroyBuffer(&m_vertexBuffer);
 	DestroyBuffer(&m_indexBuffer);
 	DestroyBuffer(&m_objectBuffer);
+	DestroyBuffer(&m_lightBuffer);
 	DestroyBuffer(&m_drawTemplateBuffer);
 	DestroyBuffer(&m_instanceBuffer);
 	for (int i = 0; i < MDK_PASS_COUNT; i++)

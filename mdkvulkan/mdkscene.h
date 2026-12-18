@@ -1,6 +1,7 @@
 ﻿#ifndef MDKSCENE_H
 #define MDKSCENE_H
 
+#include "mdkvulkan.h"
 #include <vulkan/vulkan.h>
 #include <glm/glm.hpp>
 #include <cstring>
@@ -114,9 +115,9 @@ public:
 
 	// 表示する glTF ファイル (Init で読む)。空ならリソースの立方体だけを表示する
 	void SetglTFFile(const TCHAR* pszName);
-	// シーンの配置 (全モデルに掛けるワールド変換) とライトの位置 (ワールド座標)。Init の前に設定する
+	// シーンの配置 (全モデルに掛けるワールド変換) とライト (空ならデフォルトのライト)。Init の前に設定する
 	void SetWorld(const glm::mat4& World) { m_World = World; }
-	void SetLightPosition(const glm::vec4& Position) { m_LightPosition = Position; }
+	void SetLights(const std::vector<MDKLight>& lights) { m_lights = lights; }
 	bool Init(const MDKVulkanContext& context);
 	void Term();
 	// ビューごとのビュー行列と射影行列 (Vulkan 用 : 深度 0..1、Y 軸が下向き)。
@@ -171,7 +172,7 @@ private:
 	MDKModel m_models[MDK_MODEL_COUNT];
 	std::basic_string<TCHAR> m_glTFFile;
 	glm::mat4 m_World;						// シーンの配置 (全モデルに掛けるワールド変換)
-	glm::vec4 m_LightPosition;				// ライトの位置 (ワールド座標)
+	std::vector<MDKLight> m_lights;			// ライト (ワールド座標)。Init で、空ならデフォルトのライトを入れる
 	glm::mat4 m_Views[MAX_VIEWS];
 	glm::mat4 m_Projections[MAX_VIEWS];
 
@@ -183,6 +184,7 @@ private:
 	MDKBuffer m_vertexBuffer;
 	MDKBuffer m_indexBuffer;
 	MDKBuffer m_objectBuffer;					// 物体ごとのデータ (GPUObject)
+	MDKBuffer m_lightBuffer;					// ライト (GPULight)
 	MDKBuffer m_indirectBuffers[MDK_PASS_COUNT];	// パスごとの間接描画コマンド (形状とテクスチャの組み合わせごとに 1 つ)
 	MDKBuffer m_drawTemplateBuffer;				// instanceCount = 0 の間接描画コマンド (early, late の順)。毎フレームコピーする
 	MDKBuffer m_instanceBuffer;					// インスタンスの物体番号 (early で物体数, late で物体数)
@@ -223,6 +225,7 @@ private:
 	bool CreateTexture(VkFormat format, uint32_t nWidth, uint32_t nHeight, uint32_t nMipCount, const void* pData, VkDeviceSize nDataSize, uint32_t* pnTexture);
 	bool LoadglTFModel(MDKModel* pModel);
 	bool BuildGPUScene();
+	bool CreateLightBuffer();
 	bool CreateComputePipelines();
 	bool CreateComputePipeline(int nResID, VkPipelineLayout layout, VkPipeline* pPipeline);
 	bool CreateDepthPyramid(VkExtent2D extent);

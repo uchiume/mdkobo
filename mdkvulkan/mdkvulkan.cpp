@@ -19,7 +19,7 @@ struct MDKVulkanState
 	bool m_bVSync = true;
 	VkPresentModeKHR m_presentMode = VK_PRESENT_MODE_FIFO_KHR;
 	glm::mat4 m_World = glm::mat4(1.0f);				// シーンの配置
-	glm::vec4 m_LightPosition = glm::vec4(4.0f, 4.0f, -4.0f, 1.0f);
+	std::vector<MDKLight> m_lights;						// 空ならデフォルトのライト
 
 	VkInstance m_instance = VK_NULL_HANDLE;
 	VkSurfaceKHR m_surface = VK_NULL_HANDLE;
@@ -154,9 +154,13 @@ void CMDKVulkan::SetSceneTransform(const float* pWorld)
 	m_p->m_World = (pWorld != NULL) ? glm::make_mat4(pWorld) : glm::mat4(1.0f);
 }
 
-void CMDKVulkan::SetLightPosition(float x, float y, float z)
+void CMDKVulkan::SetLights(const MDKLight* pLights, uint32_t nCount)
 {
-	m_p->m_LightPosition = glm::vec4(x, y, z, 1.0f);
+	m_p->m_lights.clear();
+	if (pLights != NULL)
+	{
+		m_p->m_lights.assign(pLights, pLights + nCount);
+	}
 }
 
 //-----------------------------------------------------------------------------
@@ -1052,7 +1056,7 @@ bool CMDKVulkan::LoadScene()
 	m_p->m_pScene = new CMDKScene();
 	m_p->m_pScene->SetglTFFile(m_p->m_szFile);
 	m_p->m_pScene->SetWorld(m_p->m_World);
-	m_p->m_pScene->SetLightPosition(m_p->m_LightPosition);
+	m_p->m_pScene->SetLights(m_p->m_lights);
 	VkExtent2D extent = { m_p->m_nRenderWidth, m_p->m_nRenderHeight };
 	if (!m_p->m_pScene->Init(context)
 		|| !m_p->m_pScene->SetDepthTarget(m_p->m_depthImage, m_p->m_depthLayerViews, extent))

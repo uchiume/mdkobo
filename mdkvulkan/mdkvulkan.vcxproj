@@ -158,6 +158,7 @@
     <ClInclude Include="mdkscene.h" />
     <ClInclude Include="mdkvulkan.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="..\version.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="dllmain.cpp" />

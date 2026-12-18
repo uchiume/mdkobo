@@ -33,6 +33,7 @@ namespace fs = std::experimental::filesystem;
 #include <sstream>
 #include <iostream>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +48,94 @@ namespace fs = std::experimental::filesystem;
 extern HMODULE g_hModule;   // mdkgltf.dll (LoadglTFResource で読むリソースはこの DLL にある)
 
 using namespace Microsoft::glTF;
+
+// ファイル全体をメモリマップして読むstreambuf。
+// glTF-SDKはインターリーブされた頂点を1頂点ずつseekして読むため、ifstreamではseekのたびに
+// バッファが捨てられて非常に遅くなる (122k プリミティブのデータで約5分)。マップならseekはポインタの移動だけで済む
+class MappedFileStreamBuf : public std::streambuf
+{
+public:
+    MappedFileStreamBuf() = default;
+    MappedFileStreamBuf(const MappedFileStreamBuf&) = delete;
+    MappedFileStreamBuf& operator=(const MappedFileStreamBuf&) = delete;
+
+    ~MappedFileStreamBuf()
+    {
+        if (m_view) UnmapViewOfFile(m_view);
+        if (m_mapping) CloseHandle(m_mapping);
+        if (m_file != INVALID_HANDLE_VALUE) CloseHandle(m_file);
+    }
+
+    // 開けなければ (サイズ0のファイルなど) falseを返す
+    bool Open(const fs::path& path)
+    {
+        m_file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (m_file == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER size = {};
+        if (!GetFileSizeEx(m_file, &size) || size.QuadPart <= 0) return false;
+        m_mapping = CreateFileMappingW(m_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!m_mapping) return false;
+        m_view = MapViewOfFile(m_mapping, FILE_MAP_READ, 0, 0, 0);
+        if (!m_view) return false;
+        m_begin = static_cast<char*>(m_view);
+        m_size = size.QuadPart;
+        SetWindow(0);
+        return true;
+    }
+
+protected:
+    int_type underflow() override
+    {
+        const off_type pos = egptr() - m_begin;
+        if (pos >= m_size) return traits_type::eof();
+        SetWindow(pos);
+        return traits_type::to_int_type(*gptr());
+    }
+
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode which) override
+    {
+        if (!(which & std::ios_base::in)) return pos_type(off_type(-1));
+        const off_type now = gptr() - m_begin;
+        const off_type target = dir == std::ios_base::beg ? off : dir == std::ios_base::cur ? now + off : m_size + off;
+        if (target < 0 || target > m_size) return pos_type(off_type(-1));
+        SetWindow(target);
+        return pos_type(target);
+    }
+
+    pos_type seekpos(pos_type pos, std::ios_base::openmode which) override
+    {
+        return seekoff(off_type(pos), std::ios_base::beg, which);
+    }
+
+private:
+    // MSVCのstreambufは取得領域の残りをintで持つので、2GBを超える範囲を一度にsetgできない。
+    // posから最大1GBを取得領域にし、読み進めたらunderflowで次の範囲に移る
+    void SetWindow(off_type pos)
+    {
+        const off_type window = (std::min<off_type>)(m_size - pos, off_type(1) << 30);
+        setg(m_begin + pos, m_begin + pos, m_begin + pos + window);
+    }
+
+    char* m_begin = nullptr;
+    off_type m_size = 0;
+    HANDLE m_file = INVALID_HANDLE_VALUE;
+    HANDLE m_mapping = nullptr;
+    void* m_view = nullptr;
+};
+
+class MappedFileStream : public std::istream
+{
+public:
+    MappedFileStream() : std::istream(nullptr) {}
+    bool Open(const fs::path& path)
+    {
+        if (!m_buf.Open(path)) return false;
+        rdbuf(&m_buf);  // 状態もgoodに戻る
+        return true;
+    }
+private:
+    MappedFileStreamBuf m_buf;
+};
 
 // The glTF SDK is decoupled from all file I/O by the IStreamReader (and IStreamWriter)
 // interface(s) and the C++ stream-based I/O library. This allows the glTF SDK to be used in
@@ -72,6 +161,13 @@ public:
         // 3. Always open the file stream in binary mode. The glTF SDK will handle any text
         //    encoding issues for us.
         auto streamPath = m_pathBase / fs::u8path(filename);
+        auto mapped = std::make_shared<MappedFileStream>();
+        if (mapped->Open(streamPath))
+        {
+            return mapped;
+        }
+
+        // メモリマップできないときは普通に開く
         auto stream = std::make_shared<std::ifstream>(streamPath, std::ios_base::binary);
 
         // Check if the stream has no errors and is ready for I/O operations

@@ -428,6 +428,28 @@ bool CMDKScene::IsModelVisible(MDKModelType type) const
 	return IsModelLoaded(type) && m_models[type].bVisible;
 }
 
+// 表示中のモデル全体の範囲 (ワールド座標の AABB)。表示中のモデルがなければ false
+bool CMDKScene::GetVisibleBounds(glm::vec3* pMin, glm::vec3* pMax) const
+{
+	glm::vec3 vMin(FLT_MAX);
+	glm::vec3 vMax(-FLT_MAX);
+	for (int i = 0; i < MDK_MODEL_COUNT; i++)
+	{
+		if (IsModelVisible((MDKModelType)i))
+		{
+			vMin = glm::min(vMin, m_models[i].vMin);
+			vMax = glm::max(vMax, m_models[i].vMax);
+		}
+	}
+	if (vMin.x > vMax.x)
+	{
+		return false;
+	}
+	*pMin = vMin;
+	*pMax = vMax;
+	return true;
+}
+
 // カリングの compute シェーダーに表示中のモデルを渡すだけなので、フレームの間ならいつ呼んでもよい
 void CMDKScene::SetModelVisible(MDKModelType type, bool bVisible)
 {
@@ -492,8 +514,9 @@ void CMDKScene::GetCullStats(MDKCullStats* pStats) const
 	}
 }
 
-// 物体の範囲 (モデル座標の AABB) を Model で変換し、ワールド座標の境界球にする
-glm::vec4 CMDKScene::ComputeSphere(const glm::vec3& vMin, const glm::vec3& vMax, const glm::mat4& Model)
+// 物体の範囲 (モデル座標の AABB) を Model で変換し、ワールド座標の境界球にする。
+// pWorldMin と pWorldMax には、ワールド座標の AABB を返す
+glm::vec4 CMDKScene::ComputeSphere(const glm::vec3& vMin, const glm::vec3& vMax, const glm::mat4& Model, glm::vec3* pWorldMin, glm::vec3* pWorldMax)
 {
 	glm::vec3 wMin(FLT_MAX);
 	glm::vec3 wMax(-FLT_MAX);
@@ -504,6 +527,8 @@ glm::vec4 CMDKScene::ComputeSphere(const glm::vec3& vMin, const glm::vec3& vMax,
 		wMin = glm::min(wMin, p);
 		wMax = glm::max(wMax, p);
 	}
+	*pWorldMin = wMin;
+	*pWorldMax = wMax;
 	glm::vec3 center = (wMin + wMax) * 0.5f;
 	return glm::vec4(center, glm::length(wMax - center));
 }
@@ -947,6 +972,8 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 	std::vector<int> itemGroups;			// items と同じ並びで、LOD グループの番号 (-1 は入っていない)
 	std::vector<int> itemLevels;
 	std::vector<MDKDrawItem> items;
+	glm::vec3 modelMin(FLT_MAX);			// モデル全体の範囲 (LOD 0 と LOD のない物体)
+	glm::vec3 modelMax(-FLT_MAX);
 	std::vector<StackEntry> stack;
 	for (int i = pglTF->GetRootNodeCount() - 1; i >= 0; i--)
 	{
@@ -1015,7 +1042,13 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 					item.nTexture = getTexture(material.nBaseColorTexture);
 				}
 			}
-			item.Sphere = ComputeSphere(info.vMin, info.vMax, item.Model);
+			glm::vec3 wMin, wMax;
+			item.Sphere = ComputeSphere(info.vMin, info.vMax, item.Model, &wMin, &wMax);
+			if (entry.nLodLevel == 0)
+			{
+				modelMin = glm::min(modelMin, wMin);
+				modelMax = glm::max(modelMax, wMax);
+			}
 			item.LodSphere = item.Sphere;
 			item.Lod = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
 			items.push_back(item);
@@ -1032,20 +1065,29 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 	// LOD グループの境界球 (LOD 0 の物体をすべて囲む球。LOD 0 に物体がなければ全レベルの物体) を求め、
 	// 物体ごとに描く画面占有率の範囲を決める。どのレベルも同じ境界球で判定するので、グループ全体が一緒に切り替わる。
 	// LOD n は coverages[n] 以上 coverages[n - 1] 未満 (LOD 0 は上限なし) のときに描く
+	// グループが多いと全物体を毎回調べるのは遅い (15 万グループ x 55 万物体で約 4 分) ので、先にグループごとの物体の番号を集めておく
+	std::vector<std::vector<size_t>> groupItems(lodGroups.size());
+	for (size_t i = 0; i < items.size(); i++)
+	{
+		if (itemGroups[i] >= 0)
+		{
+			groupItems[itemGroups[i]].push_back(i);
+		}
+	}
 	for (int nGroup = 0; nGroup < (int)lodGroups.size(); nGroup++)
 	{
 		bool bHasLevel0 = false;
-		for (size_t i = 0; i < items.size(); i++)
+		for (size_t i : groupItems[nGroup])
 		{
-			if (itemGroups[i] == nGroup && itemLevels[i] == 0)
+			if (itemLevels[i] == 0)
 			{
 				bHasLevel0 = true;
 				break;
 			}
 		}
-		auto isBoundItem = [&](size_t i) { return itemGroups[i] == nGroup && (!bHasLevel0 || itemLevels[i] == 0); };
+		auto isBoundItem = [&](size_t i) { return !bHasLevel0 || itemLevels[i] == 0; };
 		glm::vec3 vMin(FLT_MAX), vMax(-FLT_MAX);
-		for (size_t i = 0; i < items.size(); i++)
+		for (size_t i : groupItems[nGroup])
 		{
 			if (isBoundItem(i))
 			{
@@ -1056,7 +1098,7 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 		}
 		glm::vec3 center = (vMin + vMax) * 0.5f;
 		float fRadius = 0.0f;
-		for (size_t i = 0; i < items.size(); i++)
+		for (size_t i : groupItems[nGroup])
 		{
 			if (isBoundItem(i))
 			{
@@ -1064,14 +1106,11 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 			}
 		}
 		const std::vector<float>& coverages = lodGroups[nGroup].coverages;
-		for (size_t i = 0; i < items.size(); i++)
+		for (size_t i : groupItems[nGroup])
 		{
-			if (itemGroups[i] == nGroup)
-			{
-				int nLevel = itemLevels[i];
-				items[i].LodSphere = glm::vec4(center, fRadius);
-				items[i].Lod = glm::vec4(coverages[nLevel], (nLevel == 0) ? -1.0f : coverages[nLevel - 1], (float)nLevel, 0.0f);
-			}
+			int nLevel = itemLevels[i];
+			items[i].LodSphere = glm::vec4(center, fRadius);
+			items[i].Lod = glm::vec4(coverages[nLevel], (nLevel == 0) ? -1.0f : coverages[nLevel - 1], (float)nLevel, 0.0f);
 		}
 	}
 
@@ -1079,6 +1118,8 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 	m_vertexData.insert(m_vertexData.end(), vertices.begin(), vertices.end());
 	m_indexData.insert(m_indexData.end(), indices.begin(), indices.end());
 	pModel->items = items;
+	pModel->vMin = modelMin;
+	pModel->vMax = modelMax;
 	pModel->bLoaded = true;
 	return true;
 }

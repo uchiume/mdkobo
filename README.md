@@ -179,13 +179,15 @@ mdkobo.exe 0 model.gltf          :: the glTF model only
 
 The glTF file is the second argument, so pass a mode before it.
 
+When a glTF file is given, the initial view is fitted to the models that are shown: the camera looks at the center of their bounding box, from the default direction, at the distance where the whole box is on the screen. (With a mode other than `0` the built-in cube is included.) The clipping distances and the zoom range follow the size of the models. Without a glTF file, the camera starts at (4, 3, -3) and looks at the origin.
+
 Close the window to exit.
 
 ### Mouse and keyboard controls
 
 | Action | Effect |
 | --- | --- |
-| Drag with the left button | Orbit the camera around the target point (the origin at startup) |
+| Drag with the left button | Orbit the camera around the target point (at startup, the center of the models, or the origin without a glTF file) |
 | Drag with the middle button | Move the target point across the screen (pan). The point under the cursor follows the cursor |
 | Mouse wheel | Move the camera closer to or farther from the target point (the field of view stays at 45°) |
 | `V` key | Turn vertical sync on or off (on at startup) |
@@ -351,7 +353,7 @@ The `O`, `F`, and `L` keys turn occlusion culling, frustum culling, and LOD swit
 **Without an HMD (emulation mode):** run `mdkvr.exe 1`. The OpenXR calls are replaced by `*_Emu()` functions in `mdkvview.cpp`, and `mdkvulkan.dll` creates the Vulkan instance and device by itself. The Vulkan rendering is the same as with an HMD:
 
 - Each eye is rendered at 512 x 512
-- The head is at (4, 3, -3) and looks at the origin, the same as the initial view of mdkobo; the eyes are 65 mm apart, with a 90-degree field of view
+- The head is at (4, 3, -3) and looks at the origin, the same as the initial view of mdkobo without a glTF file; the eyes are 65 mm apart, with a 90-degree field of view
 - The left and right images are shown side by side in the window, synchronized to the monitor refresh rate
 
 These values are constants at the top of the emulation section in `mdkvview.cpp`.
@@ -372,7 +374,7 @@ These values are constants at the top of the emulation section in `mdkvview.cpp`
 - glTF points and lines are not drawn. Animations, skins, morph targets, and cameras are not supported.
 - Models can be shown or hidden only at startup (with the mode argument). There is no key or menu to switch them while running.
 - Texture mipmaps are not generated (DDS textures use the mipmaps in the file).
-- The initial camera position and the light are fixed in the code.
+- The light is fixed in the code, at (4, 4, -4) and weaker with distance, so models far from the origin are drawn almost only with ambient light.
 - `MSFT_lod` on materials is not supported. `MSFT_lod` on a node inside an LOD level (nested LODs) is ignored, and that node is drawn with its LOD 0.
 - LOD levels switch at the exact screen coverage values, without hysteresis, so an object near a threshold may switch back and forth while the camera moves.
 - Every combination of geometry and texture has its own indirect draw command, and commands whose instances are all culled are issued with `instanceCount = 0`. The commands are not compacted (for example with `vkCmdDrawIndexedIndirectCount`).

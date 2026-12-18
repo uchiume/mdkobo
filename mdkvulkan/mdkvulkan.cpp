@@ -1361,6 +1361,21 @@ void CMDKVulkan::RenderTargets(const float* pViews, const float* pProjections, u
 	m_p->m_bRendered = true;
 }
 
+bool CMDKVulkan::GetSceneBounds(float* pMin, float* pMax) const
+{
+	glm::vec3 vMin, vMax;
+	if (m_p->m_pScene == NULL || !m_p->m_pScene->GetVisibleBounds(&vMin, &vMax))
+	{
+		return false;
+	}
+	for (int i = 0; i < 3; i++)
+	{
+		pMin[i] = vMin[i];
+		pMax[i] = vMax[i];
+	}
+	return true;
+}
+
 void CMDKVulkan::GetStats(MDKRenderStats* pStats) const
 {
 	const MDKCullStats& stats = m_p->m_stats;

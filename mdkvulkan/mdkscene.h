@@ -75,6 +75,8 @@ struct MDKModel
 {
 	bool bLoaded;
 	bool bVisible;
+	glm::vec3 vMin;					// モデル全体の範囲 (ワールド座標の AABB。bLoaded のときだけ有効)
+	glm::vec3 vMax;
 	std::vector<MDKDrawItem> items;
 };
 
@@ -152,6 +154,7 @@ public:
 	// 表示の切り替え。位置と大きさはモデルのデータにシーンの配置 (m_World) を掛けたもの (重なってもよい)
 	bool IsModelLoaded(MDKModelType type) const;
 	bool IsModelVisible(MDKModelType type) const;
+	bool GetVisibleBounds(glm::vec3* pMin, glm::vec3* pMax) const;
 	void SetModelVisible(MDKModelType type, bool bVisible);
 
 private:
@@ -225,7 +228,7 @@ private:
 	bool CreateDepthPyramid(VkExtent2D extent);
 	void DestroyDepthPyramid();
 	void DestroyBuffer(MDKBuffer* pBuffer);
-	static glm::vec4 ComputeSphere(const glm::vec3& vMin, const glm::vec3& vMax, const glm::mat4& Model);
+	static glm::vec4 ComputeSphere(const glm::vec3& vMin, const glm::vec3& vMax, const glm::mat4& Model, glm::vec3* pWorldMin, glm::vec3* pWorldMax);
 	bool LoadBinary(HINSTANCE hInst, int nResID, char** ppBuf, unsigned int* pnSize);
 	VkShaderModule CreateShaderModule(int nResID);
 	bool CreatePipeline(int nVertResID, int nFragResID);

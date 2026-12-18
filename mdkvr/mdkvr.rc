@@ -61,8 +61,8 @@ IDI_ICON1               ICON                    "res\\mdkvr.ico"
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,0,8,0
- PRODUCTVERSION 0,0,8,0
+ FILEVERSION 0,0,8,1
+ PRODUCTVERSION 0,0,8,1
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -79,12 +79,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "matsuda.dkobo"
             VALUE "FileDescription", "vr sample"
-            VALUE "FileVersion", "0.0.8.0"
+            VALUE "FileVersion", "0.0.8.1"
             VALUE "InternalName", "mdkvr.exe"
             VALUE "LegalCopyright", "Copyright (C) 2026"
             VALUE "OriginalFilename", "mdkvr.exe"
             VALUE "ProductName", "mdkvr"
-            VALUE "ProductVersion", "0.0.8.0"
+            VALUE "ProductVersion", "0.0.8.1"
         END
     END
     BLOCK "VarFileInfo"

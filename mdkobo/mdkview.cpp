@@ -18,6 +18,10 @@ CMDKView::CMDKView()
 	, m_fVerticalAngle(asinf(-3.0f / sqrtf(34.0f)))
 	, m_fDistance(sqrtf(34.0f))
 	, m_target(0.0f, 0.0f, 0.0f)
+	, m_fMinDistance(2.0f)	// 立方体の中に入らない距離
+	, m_fMaxDistance(50.0f)
+	, m_sceneCenter(0.0f, 0.0f, 0.0f)
+	, m_fSceneRadius(0.0f)
 	, m_fInitialFoV(45.0f)
 	, m_fMouseSpeed(0.002f)
 	, m_dPrevX(0.0)
@@ -180,6 +184,7 @@ bool CMDKView::Init(int nWidth, int nHeight)
 		return false;
 	}
 	m_pVulkan = pVulkan;
+	FitToScene();
 
 	::ShowWindow(m_hWnd, SW_SHOW);
 
@@ -322,12 +327,6 @@ glm::mat4 CMDKView::getProjectionMatrix()
 
 void CMDKView::InitializeVP()
 {
-	// Projection matrix : 45 Field of View, ウィンドウの縦横比, display range : 0.1 unit <-> 100 units
-	// Vulkan は深度が 0..1 で、Y 軸が下向き
-	float fAspect = (m_nClientHeight > 0) ? (float)m_nClientWidth / (float)m_nClientHeight : 4.0f / 3.0f;
-	m_ProjectionMatrix = glm::perspectiveRH_ZO(glm::radians(m_fInitialFoV), fAspect, 0.1f, 100.0f);
-	m_ProjectionMatrix[1][1] *= -1.0f;
-
 	glm::vec3 direction(
 		cos(m_fVerticalAngle) * sin(m_fHorizontalAngle),
 		sin(m_fVerticalAngle),
@@ -344,6 +343,60 @@ void CMDKView::InitializeVP()
 
 	glm::vec3 dist = direction * m_fDistance;
 	m_ViewMatrix = glm::lookAt(m_target - dist, m_target, up);
+
+	// 表示範囲は 0.1 - 100。モデルがはみ出すときは、どこから見ても全体が入るように広げる。
+	// モデルの外から見るときは、深度の精度が落ちないように近クリップ面をモデルの手前まで離す
+	float fNear = (std::min)(0.1f, m_fDistance * 0.1f);
+	float fFar = 100.0f;
+	if (m_fSceneRadius > 0.0f)
+	{
+		float fCenterDistance = glm::length(m_sceneCenter - (m_target - dist));
+		fNear = (std::max)(fNear, (fCenterDistance - m_fSceneRadius) * 0.9f);
+		fFar = (std::max)(fFar, (fCenterDistance + m_fSceneRadius) * 1.1f);
+	}
+
+	// Projection matrix : 45 Field of View, ウィンドウの縦横比
+	// Vulkan は深度が 0..1 で、Y 軸が下向き
+	float fAspect = (m_nClientHeight > 0) ? (float)m_nClientWidth / (float)m_nClientHeight : 4.0f / 3.0f;
+	m_ProjectionMatrix = glm::perspectiveRH_ZO(glm::radians(m_fInitialFoV), fAspect, fNear, fFar);
+	m_ProjectionMatrix[1][1] *= -1.0f;
+}
+
+// 表示中のモデル全体が画面に入るように、注視点と距離を決める (視線の向きは変えない)。
+// glTF ファイルを指定していないとき (立方体だけ) は、初期の視点のままにする
+void CMDKView::FitToScene()
+{
+	glm::vec3 vMin, vMax;
+	if (m_szFile[0] == _T('\0') || !m_pVulkan->GetSceneBounds(&vMin[0], &vMax[0]))
+	{
+		return;
+	}
+	glm::vec3 center = (vMin + vMax) * 0.5f;
+	float fRadius = glm::length(vMax - center);
+	if (!(fRadius > 0.0f))
+	{
+		return;
+	}
+
+	// AABB の 8 つの角が視野に入る距離。カメラ座標では z が手前向きなので、角の奥行きは 距離 - z
+	float fTanY = tanf(glm::radians(m_fInitialFoV) * 0.5f);
+	float fTanX = fTanY * ((m_nClientHeight > 0) ? (float)m_nClientWidth / (float)m_nClientHeight : 4.0f / 3.0f);
+	glm::mat3 rotation(m_ViewMatrix);
+	float fDistance = 0.0f;
+	for (int i = 0; i < 8; i++)
+	{
+		glm::vec3 corner((i & 1) ? vMax.x : vMin.x, (i & 2) ? vMax.y : vMin.y, (i & 4) ? vMax.z : vMin.z);
+		glm::vec3 p = rotation * (corner - center);
+		fDistance = (std::max)(fDistance, p.z + (std::max)(fabsf(p.x) / fTanX, fabsf(p.y) / fTanY));
+	}
+
+	m_target = center;
+	m_fDistance = fDistance * 1.05f;	// 少し余白を付ける
+	m_fMinDistance = (std::min)(2.0f, fRadius * 0.01f);
+	m_fMaxDistance = (std::max)(50.0f, m_fDistance * 3.0f);
+	m_sceneCenter = center;
+	m_fSceneRadius = fRadius;
+	InitializeVP();
 }
 
 void CMDKView::OnLButtonDown(int pixelX, int pixelY)
@@ -403,8 +456,7 @@ void CMDKView::OnMouseWheel(int nDelta)
 {
 	// 奥に回すと近づき、手前に回すと遠ざかる (1 ノッチで 10%)。視野角は変えない
 	m_fDistance *= powf(0.9f, (float)nDelta / WHEEL_DELTA);
-	// 立方体の中に入らないように、また遠クリップ面 (100) を越えないように制限する
-	m_fDistance = (std::max)(2.0f, (std::min)(50.0f, m_fDistance));
+	m_fDistance = (std::max)(m_fMinDistance, (std::min)(m_fMaxDistance, m_fDistance));
 	InitializeVP();
 }
 

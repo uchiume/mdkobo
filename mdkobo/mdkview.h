@@ -32,6 +32,7 @@ private:
 	void OnSize(int nWidth, int nHeight);
 
 	void InitializeVP();
+	void FitToScene();
 	void OnLButtonDown(int pixelX, int pixelY);
 	void OnMouseMove(int pixelX, int pixelY, DWORD flags);
 	void OnLButtonUp(int pixelX, int pixelY);
@@ -53,6 +54,10 @@ private:
 	float m_fVerticalAngle;
 	float m_fDistance;			// 視点から注視点までの距離
 	glm::vec3 m_target;			// 注視点 (中ボタンドラッグで移動する)
+	float m_fMinDistance;		// ホイールで動かせる m_fDistance の範囲
+	float m_fMaxDistance;
+	glm::vec3 m_sceneCenter;	// 表示中のモデル全体を囲む球 (クリップ面の位置を決める。半径 0 は未設定)
+	float m_fSceneRadius;
 	float m_fInitialFoV;		// Initial Field of View
 	float m_fMouseSpeed;
 	double m_dPrevX;

@@ -611,7 +611,7 @@ namespace
 	const uint32_t EMU_EYE_WIDTH = 512;				// 片目の描画サイズ
 	const uint32_t EMU_EYE_HEIGHT = 512;
 	const float EMU_IPD = 0.065f;					// 両目の間隔 (m)
-	// 頭の位置と注視点 (m)。mdkobo の初期視点と同じく、(4,3,-3) から原点を見る (原点から約 5.8m 離れる)
+	// 頭の位置と注視点 (m)。mdkobo の (glTF を指定しないときの) 初期視点と同じく、(4,3,-3) から原点を見る (原点から約 5.8m 離れる)
 	const glm::vec3 EMU_HEAD_POSITION(4.0f, 3.0f, -3.0f);
 	const glm::vec3 EMU_TARGET(0.0f, 0.0f, 0.0f);
 	const float EMU_HALF_FOV = glm::radians(45.0f);	// 上下左右の視野角 (片側)

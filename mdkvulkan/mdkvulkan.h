@@ -142,6 +142,9 @@ public:
 	// 前のフレームのカリングの結果 (Draw / DrawStereo の中でフェンスを待った後に取り出した値)
 	void GetStats(MDKRenderStats* pStats) const;
 
+	// 表示中のモデル全体の範囲 (ワールド座標の AABB。float 3 つずつ)。表示中のモデルがなければ false。シーンを読み込んだ後に呼ぶ
+	bool GetSceneBounds(float* pMin, float* pMax) const;
+
 	bool IsOcclusionCullingSupported() const;
 	bool IsOcclusionCullingEnabled() const;
 	void SetOcclusionCulling(bool bEnable);

@@ -84,7 +84,8 @@ vec3 Shade(vec3 diffuseColor, vec3 specularColor, vec3 n, vec3 v, vec3 l)
 void main(){
 
 	// Material properties
-	vec3 MaterialDiffuseColor = texture( myTextureSampler, UV ).rgb * BaseColor.rgb;
+	vec4 MaterialColor = texture( myTextureSampler, UV ) * BaseColor;
+	vec3 MaterialDiffuseColor = MaterialColor.rgb;
 	vec3 MaterialSpecularColor = vec3(0.3,0.3,0.3);
 
 	// Ambient : simulates indirect lighting
@@ -104,5 +105,6 @@ void main(){
 		}
 	}
 
-	color.a = 0.3;
+	// Opacity. Used only for transparent objects (blending is off for the others)
+	color.a = MaterialColor.a;
 }

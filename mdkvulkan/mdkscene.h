@@ -63,7 +63,8 @@ struct MDKDrawItem
 	uint32_t nIndexCount;
 	uint32_t nTexture;					// CMDKScene::m_textures のインデックス
 	glm::mat4 Model;					// ワールド座標への変換 (シーンの配置 * glTF のノードのワールド行列)
-	glm::vec4 BaseColor;				// テクスチャの色に掛ける色
+	glm::vec4 BaseColor;				// テクスチャの色に掛ける色 (w : 不透明度。半透明でなければ 1)
+	bool bTransparent;					// 半透明 (glTF の alphaMode が BLEND)。不透明の物体の後に、奥から順に描く
 	glm::vec4 Sphere;					// ワールド座標での境界球 (xyz = 中心, w = 半径)。カリングに使う
 	// MSFT_lod : LOD グループ全体の境界球 (画面占有率を求める) と、この物体の LOD を描く画面占有率の範囲。
 	// Lod = (下限, 上限 (負なら上限なし), LOD レベル, 0)。LOD グループに入っていない物体は (0, -1, 0, 0)
@@ -87,6 +88,15 @@ struct MDKBatch
 	uint32_t nTexture;
 	uint32_t nFirstDraw;
 	uint32_t nDrawCount;
+};
+
+// 半透明の物体 1 つ分。並べ替えて描くので、形状が同じでも物体ごとに 1 つの間接描画コマンドを使う
+struct MDKTransparentDraw
+{
+	uint32_t nTexture;
+	uint32_t nDraw;						// 間接描画コマンドの番号
+	glm::vec3 center;					// 並べ替えに使う位置 (ワールド座標の境界球の中心)
+	bool bMirrored;						// 鏡映を含む変換で、三角形の表と裏が入れ替わっている
 };
 
 // カリングの結果 (前のフレームの値)
@@ -163,7 +173,8 @@ private:
 	VkDescriptorSetLayout m_descriptorSetLayout;
 	VkDescriptorPool m_descriptorPool;
 	VkPipelineLayout m_pipelineLayout;
-	VkPipeline m_pipeline;
+	VkPipeline m_pipeline;						// 不透明の物体
+	VkPipeline m_transparentPipelines[2];		// 半透明の物体 (0 : 裏面だけ、1 : 表面だけを描く)
 	VkBuffer m_uniformBuffer;
 	VkDeviceMemory m_uniformMemory;
 	MDKBuffer m_cullUniformBuffer;				// カリングの視錐台・LOD の視点など (CullUniforms)。SetViewProjection で書き換える
@@ -191,7 +202,8 @@ private:
 	MDKBuffer m_visibilityBuffer;				// 前のフレームで見えていたか (物体ごとに uint)
 	MDKBuffer m_statsBuffer;					// カリングの統計 (CPU から読む)
 	void* m_pStats;
-	std::vector<MDKBatch> m_batches;
+	std::vector<MDKBatch> m_batches;			// 不透明の物体
+	std::vector<MDKTransparentDraw> m_transparentDraws;	// 半透明の物体 (Draw で奥から順に並べ替える)
 	uint32_t m_nObjectCount;
 	uint32_t m_nDrawCount;						// 1 パスの間接描画コマンドの数
 	VkDeviceSize m_nHostBufferBytes;			// VRAM に入らず、メインメモリに置いたバッファの大きさ
@@ -235,6 +247,8 @@ private:
 	bool LoadBinary(HINSTANCE hInst, int nResID, char** ppBuf, unsigned int* pnSize);
 	VkShaderModule CreateShaderModule(int nResID);
 	bool CreatePipeline(int nVertResID, int nFragResID);
+	void DrawIndirect(VkCommandBuffer commandBuffer, VkBuffer indirectBuffer, uint32_t nFirstDraw, uint32_t nDrawCount);
+	void DrawTransparent(VkCommandBuffer commandBuffer, VkBuffer indirectBuffer);
 	bool CreateDescriptorSetLayout();
 	bool CreateDescriptorPool(uint32_t nSets);
 	bool AllocateDescriptorSet(VkImageView view, VkDescriptorSet* pDescriptorSet);

@@ -40,7 +40,7 @@ struct ObjectData {
 	vec4 Sphere;		// bounding sphere in world space (xyz = center, w = radius)
 	uvec4 Draw;		// draw command index, first instance slot, model type, indexCount
 	vec4 LodSphere;		// MSFT_lod: bounding sphere of the whole LOD group in world space
-	vec4 Lod;		// MSFT_lod: min coverage, max coverage (negative: no limit), LOD level, 0
+	vec4 Lod;		// MSFT_lod: min coverage, max coverage (negative: no limit), LOD level. w : 1 for a transparent object
 };
 
 // Same layout as VkDrawIndexedIndirectCommand
@@ -286,7 +286,10 @@ void main()
 	// The early pass also skips the objects that left the frustum or whose LOD level is no longer
 	// selected since the previous frame. The tests give the same results in both passes, so the
 	// late pass knows what was drawn early.
-	bool drawnEarly = occlusionEnabled != 0u && modelShown && lodSelected && inFrustum && visibility[i] != 0u;
+	// Transparent objects are drawn in the late pass only, after all opaque objects, so they
+	// never hide other objects (they are not in the depth pyramid either).
+	bool transparent = object.Lod.w != 0.0;
+	bool drawnEarly = occlusionEnabled != 0u && modelShown && lodSelected && inFrustum && visibility[i] != 0u && !transparent;
 
 	bool draw;
 	if (pass == 0u)

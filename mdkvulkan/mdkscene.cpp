@@ -42,7 +42,7 @@ struct GPUObject
 	glm::vec4 Sphere;			// ワールド座標での境界球
 	glm::uvec4 Draw;			// 間接描画コマンドの番号, そのコマンドのインスタンスの開始位置, モデルの種類, indexCount
 	glm::vec4 LodSphere;		// MSFT_lod : LOD グループ全体の境界球
-	glm::vec4 Lod;				// MSFT_lod : 画面占有率の下限, 上限 (負なら上限なし), LOD レベル, 0
+	glm::vec4 Lod;				// MSFT_lod : 画面占有率の下限, 上限 (負なら上限なし), LOD レベル。w : 半透明なら 1
 };
 
 // cull.comp の CullUniforms ブロック (std140) と同じ並び。両目で共通の値で、フレームごとに 1 回書き換える
@@ -243,6 +243,7 @@ CMDKScene::CMDKScene()
 	, m_descriptorPool(VK_NULL_HANDLE)
 	, m_pipelineLayout(VK_NULL_HANDLE)
 	, m_pipeline(VK_NULL_HANDLE)
+	, m_transparentPipelines()
 	, m_uniformBuffer(VK_NULL_HANDLE)
 	, m_uniformMemory(VK_NULL_HANDLE)
 	, m_cullUniformBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
@@ -1048,6 +1049,14 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 			}
 
 			const PrimitiveInfo& info = primitiveInfo[std::make_pair(primitive.nIndexData, primitive.nVertexData)];
+			MDKglTFMaterial material;
+			bool bMaterial = primitive.nMaterial >= 0 && pglTF->GetMaterial(primitive.nMaterial, &material);
+			bool bTransparent = bMaterial && material.alphaMode == MDKGLTF_ALPHA_BLEND;
+			if (bTransparent && material.baseColorFactor[3] <= 0.0f)
+			{
+				continue;	// 完全に透明な物体は描かない
+			}
+
 			MDKDrawItem item;
 			item.nVertexOffset = vertexOffset[primitive.nVertexData];
 			item.nFirstIndex = info.nFirstIndex;
@@ -1055,10 +1064,14 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 			item.nTexture = 0;	// テクスチャがなければ白
 			item.Model = m_World * glm::make_mat4(node.worldMatrix);	// シーンの配置を掛けてワールド座標にする
 			item.BaseColor = glm::vec4(1.0f);
-			MDKglTFMaterial material;
-			if (primitive.nMaterial >= 0 && pglTF->GetMaterial(primitive.nMaterial, &material))
+			item.bTransparent = bTransparent;
+			if (bMaterial)
 			{
 				item.BaseColor = glm::make_vec4(material.baseColorFactor);
+				if (!bTransparent)
+				{
+					item.BaseColor.w = 1.0f;	// alphaMode が BLEND でなければ、不透明度は使わない
+				}
 				// 頂点の UV は TEXCOORD_0 だけを読んでいるので、ほかの UV を使うテクスチャは使わない
 				if (primitive.pTexCoords != NULL && material.nBaseColorTexCoord == 0)
 				{
@@ -1159,6 +1172,7 @@ bool CMDKScene::BuildGPUScene()
 		int32_t nVertexOffset;
 		uint32_t nFirstIndex;
 		uint32_t nIndexCount;
+		bool bTransparent;
 		std::vector<GPUObject> objects;
 	};
 	typedef std::tuple<uint32_t, int32_t, uint32_t, uint32_t> GroupKey;
@@ -1173,12 +1187,15 @@ bool CMDKScene::BuildGPUScene()
 		}
 		for (const MDKDrawItem& item : model.items)
 		{
-			GroupKey key = std::make_tuple(item.nTexture, item.nVertexOffset, item.nFirstIndex, item.nIndexCount);
-			auto it = groupIndex.find(key);
-			if (it == groupIndex.end())
+			uint32_t nGroup = (uint32_t)groups.size();
+			if (!item.bTransparent)	// 半透明の物体は 1 つずつ並べ替えて描くので、まとめない
 			{
-				it = groupIndex.insert(std::make_pair(key, (uint32_t)groups.size())).first;
-				groups.push_back({ item.nTexture, item.nVertexOffset, item.nFirstIndex, item.nIndexCount });
+				GroupKey key = std::make_tuple(item.nTexture, item.nVertexOffset, item.nFirstIndex, item.nIndexCount);
+				nGroup = groupIndex.insert(std::make_pair(key, nGroup)).first->second;
+			}
+			if (nGroup == (uint32_t)groups.size())
+			{
+				groups.push_back({ item.nTexture, item.nVertexOffset, item.nFirstIndex, item.nIndexCount, item.bTransparent });
 			}
 			GPUObject object;
 			object.M = item.Model;
@@ -1187,7 +1204,8 @@ bool CMDKScene::BuildGPUScene()
 			object.Draw = glm::uvec4(0, 0, (uint32_t)nType, item.nIndexCount);	// x, y は下で決める
 			object.LodSphere = item.LodSphere;
 			object.Lod = item.Lod;
-			groups[it->second].objects.push_back(object);
+			object.Lod.w = item.bTransparent ? 1.0f : 0.0f;
+			groups[nGroup].objects.push_back(object);
 		}
 	}
 	if (groups.empty() || m_vertexData.empty() || m_indexData.empty())
@@ -1195,14 +1213,17 @@ bool CMDKScene::BuildGPUScene()
 		return false;
 	}
 
-	// テクスチャごとに 1 回の間接描画で描けるように、テクスチャの順に並べる (同じテクスチャの中では見つかった順)
-	std::stable_sort(groups.begin(), groups.end(), [](const DrawGroup& a, const DrawGroup& b) { return a.nTexture < b.nTexture; });
+	// 不透明の物体はテクスチャごとに 1 回の間接描画で描けるように、テクスチャの順に並べる (同じテクスチャの中では見つかった順)。
+	// 半透明の物体はその後ろに置く (描く順番は Draw で決める)
+	std::stable_sort(groups.begin(), groups.end(), [](const DrawGroup& a, const DrawGroup& b)
+		{ return std::make_pair(a.bTransparent, a.nTexture) < std::make_pair(b.bTransparent, b.nTexture); });
 
 	// 物体はコマンドの順に並べる。コマンドのインスタンスの物体番号は、インスタンスのバッファの
 	// [そのコマンドの最初の物体の位置, + 物体の数) に書く (late パスは物体数だけ後ろ)
 	std::vector<GPUObject> objects;
 	std::vector<VkDrawIndexedIndirectCommand> commands(groups.size());
 	m_batches.clear();
+	m_transparentDraws.clear();
 	for (uint32_t g = 0; g < (uint32_t)groups.size(); g++)
 	{
 		DrawGroup& group = groups[g];
@@ -1220,6 +1241,12 @@ bool CMDKScene::BuildGPUScene()
 		command.vertexOffset = group.nVertexOffset;
 		command.firstInstance = nFirstSlot;
 
+		if (group.bTransparent)
+		{
+			const GPUObject& object = group.objects[0];
+			m_transparentDraws.push_back({ group.nTexture, g, glm::vec3(object.Sphere), glm::determinant(glm::mat3(object.M)) < 0.0f });
+			continue;
+		}
 		if (m_batches.empty() || m_batches.back().nTexture != group.nTexture)
 		{
 			m_batches.push_back({ group.nTexture, g, 0 });
@@ -1503,6 +1530,23 @@ bool CMDKScene::CreatePipeline(int nVertResID, int nFragResID)
 		pipelineInfo.renderPass = m_context.renderPass;
 		pipelineInfo.subpass = 0;
 		bResult = vkCreateGraphicsPipelines(m_context.device, VK_NULL_HANDLE, 1, &pipelineInfo, NULL, &m_pipeline) == VK_SUCCESS;
+
+		// 半透明 : 後ろの色と混ぜる。深度は比べるだけで書かない (後ろの半透明の物体を隠さないように)。
+		// 物体の中でも奥の面から描くように、裏面だけのパイプラインと表面だけのパイプラインに分ける
+		blendAttachment.blendEnable = VK_TRUE;
+		blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+		blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+		blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+		blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+		blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+		depthStencil.depthWriteEnable = VK_FALSE;
+		const VkCullModeFlags cullModes[2] = { VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_BACK_BIT };
+		for (int i = 0; i < 2 && bResult; i++)
+		{
+			rasterization.cullMode = cullModes[i];
+			bResult = vkCreateGraphicsPipelines(m_context.device, VK_NULL_HANDLE, 1, &pipelineInfo, NULL, &m_transparentPipelines[i]) == VK_SUCCESS;
+		}
 	}
 
 	vkDestroyShaderModule(m_context.device, vertShader, NULL);
@@ -2172,7 +2216,7 @@ void CMDKScene::BuildDepthPyramid(VkCommandBuffer commandBuffer)
 	}
 }
 
-// pass の間接描画コマンドで描く (レンダーパスの中で呼ぶ)。テクスチャごとに 1 回の vkCmdDrawIndexedIndirect
+// pass の間接描画コマンドで描く (レンダーパスの中で呼ぶ)。不透明の物体はテクスチャごとに 1 回の vkCmdDrawIndexedIndirect
 void CMDKScene::Draw(VkCommandBuffer commandBuffer, VkExtent2D extent, MDKRenderPass pass)
 {
 	// Use our shader (どのモデルも同じシェーダーで描く)
@@ -2187,33 +2231,71 @@ void CMDKScene::Draw(VkCommandBuffer commandBuffer, VkExtent2D extent, MDKRender
 	vkCmdBindVertexBuffers(commandBuffer, 0, 1, &m_vertexBuffer.buffer, &offset);
 	vkCmdBindIndexBuffer(commandBuffer, m_indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
 
-	const uint32_t nStride = sizeof(VkDrawIndexedIndirectCommand);
 	VkBuffer indirectBuffer = m_indirectBuffers[pass].buffer;
 	for (const MDKBatch& batch : m_batches)
 	{
 		// SceneUniforms, myTextureSampler, Objects, Instances and Lights
 		vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &m_textures[batch.nTexture].descriptorSet, 0, NULL);
+		DrawIndirect(commandBuffer, indirectBuffer, batch.nFirstDraw, batch.nDrawCount);
+	}
 
-		VkDeviceSize nOffset = (VkDeviceSize)batch.nFirstDraw * nStride;
-		uint32_t nRemaining = batch.nDrawCount;
-		if (m_context.bMultiDrawIndirect)
+	// 半透明の物体は、不透明の物体がすべて描き終わってから描く
+	if (pass == MDK_PASS_LATE)
+	{
+		DrawTransparent(commandBuffer, indirectBuffer);
+	}
+}
+
+// nFirstDraw から nDrawCount 個の間接描画コマンドで描く
+void CMDKScene::DrawIndirect(VkCommandBuffer commandBuffer, VkBuffer indirectBuffer, uint32_t nFirstDraw, uint32_t nDrawCount)
+{
+	const uint32_t nStride = sizeof(VkDrawIndexedIndirectCommand);
+	VkDeviceSize nOffset = (VkDeviceSize)nFirstDraw * nStride;
+	// 1 回で描ける数 (maxDrawIndirectCount) を超える場合は分けて呼ぶ。multiDrawIndirect が使えなければ 1 つずつ呼ぶ
+	const uint32_t nMaxCount = m_context.bMultiDrawIndirect ? m_context.nMaxDrawIndirectCount : 1;
+	while (nDrawCount > 0)
+	{
+		uint32_t nCount = (std::min)(nDrawCount, nMaxCount);
+		vkCmdDrawIndexedIndirect(commandBuffer, indirectBuffer, nOffset, nCount, nStride);
+		nOffset += (VkDeviceSize)nCount * nStride;
+		nDrawCount -= nCount;
+	}
+}
+
+// 半透明の物体を、視点 (両目の中点) から遠い順に描く。物体ごとに、裏面、表面の順に描く。
+// 並べ替えは物体単位なので、入り組んだ形や食い込んだ物体では順番が正しくないことがある。
+// カリングで描かないことにした物体も、instanceCount が 0 のコマンドとして呼ぶ
+void CMDKScene::DrawTransparent(VkCommandBuffer commandBuffer, VkBuffer indirectBuffer)
+{
+	if (m_transparentDraws.empty())
+	{
+		return;
+	}
+
+	glm::vec3 eye(0.0f);
+	for (uint32_t i = 0; i < m_context.nViewCount; i++)
+	{
+		eye += glm::vec3(glm::inverse(m_Views[i])[3]) / (float)m_context.nViewCount;
+	}
+	std::stable_sort(m_transparentDraws.begin(), m_transparentDraws.end(), [&eye](const MDKTransparentDraw& a, const MDKTransparentDraw& b)
 		{
-			// 1 回で描ける数 (maxDrawIndirectCount) を超える場合は分けて呼ぶ
-			while (nRemaining > 0)
-			{
-				uint32_t nCount = (std::min)(nRemaining, m_context.nMaxDrawIndirectCount);
-				vkCmdDrawIndexedIndirect(commandBuffer, indirectBuffer, nOffset, nCount, nStride);
-				nOffset += (VkDeviceSize)nCount * nStride;
-				nRemaining -= nCount;
-			}
+			glm::vec3 da = a.center - eye;
+			glm::vec3 db = b.center - eye;
+			return glm::dot(da, da) > glm::dot(db, db);
+		});
+
+	uint32_t nTexture = UINT32_MAX;
+	for (const MDKTransparentDraw& draw : m_transparentDraws)
+	{
+		if (draw.nTexture != nTexture)
+		{
+			nTexture = draw.nTexture;
+			vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &m_textures[nTexture].descriptorSet, 0, NULL);
 		}
-		else
+		for (int i = 0; i < 2; i++)
 		{
-			// multiDrawIndirect が使えなければ 1 つずつ呼ぶ
-			for (uint32_t i = 0; i < nRemaining; i++)
-			{
-				vkCmdDrawIndexedIndirect(commandBuffer, indirectBuffer, nOffset + (VkDeviceSize)i * nStride, 1, nStride);
-			}
+			vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, m_transparentPipelines[draw.bMirrored ? 1 - i : i]);
+			DrawIndirect(commandBuffer, indirectBuffer, draw.nDraw, 1);
 		}
 	}
 }
@@ -2260,6 +2342,7 @@ void CMDKScene::Term()
 	DestroyBuffer(&m_visibilityBuffer);
 	DestroyBuffer(&m_statsBuffer);
 	m_batches.clear();
+	m_transparentDraws.clear();
 	m_nObjectCount = 0;
 	m_nDrawCount = 0;
 	m_nHostBufferBytes = 0;
@@ -2278,6 +2361,11 @@ void CMDKScene::Term()
 	m_textures.clear();	// デスクリプタセットはプールと一緒に破棄される
 
 	vkDestroyPipeline(device, m_pipeline, NULL);
+	for (VkPipeline& pipeline : m_transparentPipelines)
+	{
+		vkDestroyPipeline(device, pipeline, NULL);
+		pipeline = VK_NULL_HANDLE;
+	}
 	vkDestroyPipelineLayout(device, m_pipelineLayout, NULL);
 	vkDestroyDescriptorPool(device, m_descriptorPool, NULL);
 	vkDestroyDescriptorSetLayout(device, m_descriptorSetLayout, NULL);

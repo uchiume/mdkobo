@@ -20,13 +20,14 @@ This repository also contains [mdkvr](#mdkvr-vr-viewer), a VR viewer built with 
   - Reads meshes compressed with `KHR_draco_mesh_compression` (decoded with [Draco](https://github.com/google/draco)). The decoded vertices are in Draco's order, and triangles that the encoder removed (degenerate triangles) are not restored
   - Vertex data and indices shared by several primitives are read once and uploaded to the GPU once
   - Each node is drawn with its world matrix, and each primitive with its material's base color and base color texture
+  - Materials with the alpha mode `BLEND` are drawn transparent (see [Transparency](#transparency))
   - Texture images: PNG (decoded to RGBA with [LodePNG](https://github.com/lvandeve/lodepng)) and DDS (DXT1, DXT3, DXT5, uploaded compressed as BC1, BC2, BC3 with the mipmaps in the file, read in the same way as `loadDDS` in the [opengl-tutorial](https://www.opengl-tutorial.org/beginners-tutorials/tutorial-5-a-textured-cube/)). The format is detected from the image data, so a DDS file can be referenced from `uri`
 - GPU-driven rendering
   - The vertices and indices of all models are stored in one vertex buffer and one index buffer in device-local memory (VRAM). If a buffer does not fit in VRAM, it is placed in main memory instead, which the GPU reads over PCIe (see [GPU memory](#gpu-memory))
   - Per-object data (model matrix, base color, bounding sphere, draw command) is stored in a storage buffer
   - Objects with the same geometry are drawn as instances of one indirect draw command (see [Instanced drawing](#instanced-drawing))
   - A compute shader counts the instances of each indirect draw command, and the commands are drawn with one `vkCmdDrawIndexedIndirect` per texture (`multiDrawIndirect`)
-  - Both models use the same shaders and pipeline
+  - Both models use the same shaders
 - Level of detail with `MSFT_lod`, selected on the GPU by screen coverage (see [Level of detail (MSFT_lod)](#level-of-detail-msft_lod))
 - Frustum culling on the GPU (see [Frustum culling](#frustum-culling))
 - Two-pass occlusion culling on the GPU (see [Occlusion culling](#occlusion-culling))
@@ -210,7 +211,7 @@ MDKOBO - 60.0 fps (16.65 ms) - VSync ON (FIFO) - LOD ON, Frustum ON, Occlusion O
 | `6 outside` | Objects that were outside the view frustum and were not drawn |
 | `327 occluded` | Objects that were hidden behind other objects and were not drawn |
 | `649 draws` | Indirect draw commands that drew at least one instance, in the early and late passes together |
-| `743 cmds` | Indirect draw commands in one pass (one for each combination of geometry and texture) |
+| `743 cmds` | Indirect draw commands in one pass (one for each combination of geometry and texture, and one for each transparent object) |
 | `0.36M tris` | Triangles drawn |
 | `1.91 GB of geometry in main memory` | Shown only when the vertex or index buffer did not fit in VRAM: the size of the buffers placed in main memory (see [GPU memory](#gpu-memory)) |
 
@@ -275,6 +276,16 @@ Objects that are hidden behind other objects are not drawn. The test runs on the
 The test is conservative: an object is culled only when its whole bounding sphere is behind the depth pyramid, so the image is the same as with culling off. Objects whose bounding sphere crosses the near plane are always drawn.
 
 With `jet10.gltf` (747 objects, 0.59 million triangles), 353 objects were culled from the initial view, and the triangles drawn went down to 0.42 million. On a GeForce GT 1030, the frame time did not change at this size (about 1.8 ms with culling on or off), because the hidden parts were already cheap to reject by the depth test and the culling has a small fixed cost. The benefit is expected for much larger models, where vertex processing takes most of the frame time.
+
+### Transparency
+
+Objects whose material has the alpha mode `BLEND` are drawn transparent, with the alpha of the base color times the alpha of the base color texture. Objects with a base color alpha of 0 (fully transparent) are not drawn at all.
+
+- The transparent objects are drawn at the end of the late pass, after all opaque objects, from the farthest to the nearest. They are sorted on the CPU every frame by the distance from the camera (in mdkvr, from the midpoint of the eyes) to the center of their bounding sphere.
+- They are tested against the depth buffer but not written to it, so they do not hide each other. Each object is drawn twice, first its back faces and then its front faces.
+- Each transparent object has its own indirect draw command, so it can be drawn in any order. It is culled like the opaque objects, but never hides other objects.
+
+The order is decided for whole objects, so transparent objects that intersect, or complex shapes that overlap themselves, may be blended in the wrong order.
 
 ### Using the Vulkan validation layer
 
@@ -369,7 +380,7 @@ These values are constants at the top of the emulation section in `mdkvview.cpp`
 
 ## Known limitations
 
-- Materials use only the base color factor and the base color texture (with `TEXCOORD_0`). Metallic, roughness, normal, occlusion, and emissive maps and alpha are ignored.
+- Materials use only the base color factor and the base color texture (with `TEXCOORD_0`). Metallic, roughness, normal, occlusion, and emissive maps are ignored. The alpha mode `MASK` is drawn as opaque.
 - All textures use the same sampler (linear, repeat); the glTF `samplers` are not used. JPEG images and the `MSFT_texture_dds` extension are not supported (a DDS file can be referenced directly from `uri`).
 - glTF primitives without normals are drawn with ambient light only.
 - glTF points and lines are not drawn. Animations, skins, morph targets, and cameras are not supported.

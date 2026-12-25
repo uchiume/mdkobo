@@ -159,6 +159,55 @@ struct MDKglTFNode
 	const float* pScreenCoverages;		// (なければ NULL)
 };
 
+// アニメーションで動かすノードの値 (glTF の animation.channels[].target.path)
+enum MDKglTFAnimationPath
+{
+	MDKGLTF_PATH_TRANSLATION = 0,		// xyz
+	MDKGLTF_PATH_ROTATION,				// クォータニオン xyzw
+	MDKGLTF_PATH_SCALE,					// xyz
+	MDKGLTF_PATH_WEIGHTS				// モーフターゲットの重み (ターゲットの数だけ)
+};
+
+// キーフレームの間の補間 (glTF の animation.samplers[].interpolation)
+enum MDKglTFInterpolation
+{
+	MDKGLTF_INTERPOLATION_LINEAR = 0,	// 線形 (回転は球面線形補間)
+	MDKGLTF_INTERPOLATION_STEP,			// 次のキーフレームまで前の値のまま
+	MDKGLTF_INTERPOLATION_CUBICSPLINE	// エルミート曲線 (キーフレームごとに入りの接線、値、出の接線を持つ)
+};
+
+// glTF の animation.samplers の 1 つ。キーフレームの時刻と値
+struct MDKglTFAnimationSampler
+{
+	MDKglTFInterpolation interpolation;
+	unsigned int nKeyCount;				// キーフレームの数 (読めなかったら 0)
+	const float* pTimes;				// 時刻 (秒、昇順) * nKeyCount
+	unsigned int nComponentCount;		// 1 つの値の float の数 (translation と scale は 3、rotation は 4、weights はターゲットの数)
+	const float* pValues;				// 値 * nKeyCount。CUBICSPLINE ではキーフレームごとに 入りの接線, 値, 出の接線 の順で 3 倍の数がある
+										// (正規化された整数で書かれていても float にしてある)
+};
+
+// glTF の animation.channels の 1 つ。サンプラーの値でノードの translation, rotation, scale, weights のどれかを動かす。
+// 使えない channel (ノードやサンプラーがない、値の数が合わない、など) は入れていない
+struct MDKglTFAnimationChannel
+{
+	int nSampler;						// MDKglTFAnimation の pSamplers のインデックス
+	int nNode;							// 動かすノードのインデックス
+	MDKglTFAnimationPath path;
+};
+
+// glTF の animation
+struct MDKglTFAnimation
+{
+	const char* pszName;				// UTF-8 (名前がなければ "")
+	float startTime;					// channel が使うサンプラーの最初と最後のキーフレームの時刻 (秒)。channel がなければ 0
+	float endTime;
+	unsigned int nChannelCount;
+	const MDKglTFAnimationChannel* pChannels;	// (なければ NULL)
+	unsigned int nSamplerCount;			// glTF の samplers と同じ数、同じ順番
+	const MDKglTFAnimationSampler* pSamplers;	// (なければ NULL)
+};
+
 class MDKGLTF_API CMDKglTF {
 public:
 	static CMDKglTF* GetInstance();
@@ -181,6 +230,14 @@ public:
 	bool GetTexture(int nIndex, MDKglTFTexture* pTexture) const;
 	int GetImageCount() const;
 	bool GetImage(int nIndex, MDKglTFImage* pImage) const;
+	int GetAnimationCount() const;
+	bool GetAnimation(int nIndex, MDKglTFAnimation* pAnimation) const;
+	// アニメーション nAnimation の時刻 fTime (秒) の値を、動かすノードの translation, rotation, scale に入れ、
+	// そのノードと子孫 (MSFT_lod の LOD ノードも) の localMatrix と worldMatrix を計算し直す。
+	// 最初のキーフレームより前は最初の値、最後より後は最後の値になる (繰り返しは呼び出し側で時刻を決める)。
+	// 前に別のアニメーションを適用していたら、そのアニメーションが動かしたノードをファイルの値に戻してから適用する。
+	// matrix で書かれたノードと weights (モーフ) は動かさない
+	bool ApplyAnimation(int nAnimation, float fTime);
 
 private:
 	CMDKglTF();

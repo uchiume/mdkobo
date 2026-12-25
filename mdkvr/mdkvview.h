@@ -63,6 +63,7 @@ private:
 	void ToggleLod();
 	void ResetFrameRate();
 	void UpdateFrameRate(bool bFrameDrawn);
+	void UpdateAnimation();
 
 	bool InitVR();
 	void TermVR();
@@ -111,6 +112,11 @@ private:
 	LARGE_INTEGER m_freq;
 	LARGE_INTEGER m_fpsStart;
 	uint32_t m_nFrames;			// m_fpsStart から両目を描いたフレームの数
+
+	// アニメーションの再生 (mdkobo の CMDKView と同じ)
+	int m_nAnimation;			// 再生するアニメーション
+	LARGE_INTEGER m_animationStart;	// 再生を始めた時刻 (QuadPart が 0 ならまだ始めていない)
+	double m_dAnimationUpdated;	// 最後に姿勢を更新した経過時間 (秒。ANIMATION_INTERVAL の倍数)
 
 	// OpenXR
 	XrInstance m_instance;

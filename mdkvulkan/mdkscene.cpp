@@ -8,6 +8,7 @@
 #include <cfloat>
 #include <algorithm>
 #include <tuple>
+#include <cmath>
 
 #include "resource.h"
 
@@ -44,6 +45,8 @@ struct GPUObject
 	glm::vec4 LodSphere;		// MSFT_lod : LOD グループ全体の境界球
 	glm::vec4 Lod;				// MSFT_lod : 画面占有率の下限, 上限 (負なら上限なし), LOD レベル。w : 半透明なら 1
 };
+// アニメーションでは GPUObject の先頭 (M, BaseColor, Sphere) だけを書き換える
+static_assert(offsetof(GPUObject, Sphere) + sizeof(glm::vec4) == sizeof(MDKObjectTransform), "MDKObjectTransform must match the head of GPUObject");
 
 // cull.comp の CullUniforms ブロック (std140) と同じ並び。両目で共通の値で、フレームごとに 1 回書き換える
 struct CullUniforms
@@ -259,6 +262,10 @@ CMDKScene::CMDKScene()
 	, m_statsBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_pStats(NULL)
 	, m_nObjectCount(0)
+	, m_nAnimationCount(0)
+	, m_animationStaging({ VK_NULL_HANDLE, VK_NULL_HANDLE })
+	, m_pAnimationStaging(NULL)
+	, m_bAnimationChanged(false)
 	, m_nDrawCount(0)
 	, m_nHostBufferBytes(0)
 	// オクルージョンカリングは VK_EXT_sampler_filter_minmax があるときだけ ON にする (Init で決める)
@@ -977,6 +984,36 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 		return nResult;
 	};
 
+	// アニメーションで動く可能性のあるノード : どれかのアニメーションが動かすノードと、その子孫 (MSFT_lod の LOD ノードも)
+	std::vector<bool> animated(pglTF->GetNodeCount(), false);
+	{
+		std::vector<int> work;
+		for (int a = 0; a < pglTF->GetAnimationCount(); a++)
+		{
+			MDKglTFAnimation animation;
+			if (pglTF->GetAnimation(a, &animation))
+			{
+				for (unsigned int c = 0; c < animation.nChannelCount; c++)
+				{
+					work.push_back(animation.pChannels[c].nNode);
+				}
+			}
+		}
+		while (!work.empty())
+		{
+			int n = work.back();
+			work.pop_back();
+			MDKglTFNode node;
+			if (n < 0 || n >= (int)animated.size() || animated[n] || !pglTF->GetNode(n, &node))
+			{
+				continue;
+			}
+			animated[n] = true;
+			work.insert(work.end(), node.pChildren, node.pChildren + node.nChildCount);
+			work.insert(work.end(), node.pLods, node.pLods + node.nLodCount);
+		}
+	}
+
 	// シーンのルートからノードをたどり、メッシュを持つノードの primitive を描画の単位にする。
 	// MSFT_lod のノード (extras に MSFT_screencoverage があるもの) は LOD グループにする。
 	// LOD 0 はそのノードと子孫、LOD 1, 2, ... は ids のノードと子孫で、元のノードと入れ替えて描く。
@@ -1086,6 +1123,9 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 				modelMax = glm::max(modelMax, wMax);
 			}
 			item.LodSphere = item.Sphere;
+			item.nAnimatedNode = animated[nNode] ? nNode : -1;
+			item.vLocalMin = info.vMin;
+			item.vLocalMax = info.vMax;
 			item.Lod = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
 			items.push_back(item);
 			itemGroups.push_back(entry.nLodGroup);
@@ -1174,6 +1214,7 @@ bool CMDKScene::BuildGPUScene()
 		uint32_t nIndexCount;
 		bool bTransparent;
 		std::vector<GPUObject> objects;
+		std::vector<const MDKDrawItem*> items;	// objects と同じ並びの、元の描画単位
 	};
 	typedef std::tuple<uint32_t, int32_t, uint32_t, uint32_t> GroupKey;
 	std::map<GroupKey, uint32_t> groupIndex;
@@ -1206,6 +1247,7 @@ bool CMDKScene::BuildGPUScene()
 			object.Lod = item.Lod;
 			object.Lod.w = item.bTransparent ? 1.0f : 0.0f;
 			groups[nGroup].objects.push_back(object);
+			groups[nGroup].items.push_back(&item);
 		}
 	}
 	if (groups.empty() || m_vertexData.empty() || m_indexData.empty())
@@ -1224,14 +1266,30 @@ bool CMDKScene::BuildGPUScene()
 	std::vector<VkDrawIndexedIndirectCommand> commands(groups.size());
 	m_batches.clear();
 	m_transparentDraws.clear();
+	m_animatedObjects.clear();
+	m_animatedTransforms.clear();
+	m_transparentAnimated.clear();
 	for (uint32_t g = 0; g < (uint32_t)groups.size(); g++)
 	{
 		DrawGroup& group = groups[g];
 		uint32_t nFirstSlot = (uint32_t)objects.size();
-		for (GPUObject& object : group.objects)
+		for (size_t k = 0; k < group.objects.size(); k++)
 		{
+			GPUObject& object = group.objects[k];
 			object.Draw.x = g;
 			object.Draw.y = nFirstSlot;
+			const MDKDrawItem& item = *group.items[k];
+			if (item.nAnimatedNode >= 0)
+			{
+				if (group.bTransparent)
+				{
+					// 半透明の物体は 1 つのコマンドに 1 つだけ
+					m_transparentAnimated.resize(groups.size(), -1);
+					m_transparentAnimated[g] = (int)m_animatedObjects.size();
+				}
+				m_animatedObjects.push_back({ (uint32_t)objects.size(), item.nAnimatedNode, item.vLocalMin, item.vLocalMax, group.bTransparent });
+				m_animatedTransforms.push_back({ object.M, object.BaseColor, object.Sphere });
+			}
 			objects.push_back(object);
 		}
 		VkDrawIndexedIndirectCommand& command = commands[g];
@@ -1279,6 +1337,21 @@ bool CMDKScene::BuildGPUScene()
 	if (!CreateLightBuffer())
 	{
 		return false;
+	}
+
+	// アニメーションで動く物体があれば、物体データの先頭 (MDKObjectTransform) を送るためのバッファを作ってマップしておく
+	m_nAnimationCount = 0;
+	if (!m_animatedObjects.empty())
+	{
+		VkDeviceSize nSize = m_animatedTransforms.size() * sizeof(MDKObjectTransform);
+		if (!CreateBuffer(nSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+				NULL, &m_animationStaging.buffer, &m_animationStaging.memory)
+			|| vkMapMemory(m_context.device, m_animationStaging.memory, 0, nSize, 0, &m_pAnimationStaging) != VK_SUCCESS)
+		{
+			m_pAnimationStaging = NULL;
+			return false;
+		}
+		m_nAnimationCount = CMDKglTF::GetInstance()->GetAnimationCount();	// CMDKglTF は最後に読んだ glTF ファイルを持っている
 	}
 
 	// 間接描画コマンドは毎フレーム、カリングの前にコピー元からコピーし、カリングの compute シェーダーが instanceCount を数える
@@ -2118,10 +2191,27 @@ void CMDKScene::BeginFrame(VkCommandBuffer commandBuffer)
 	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 	barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	// (アニメーションで物体データを書き換えるので、前のフレームの頂点シェーダーの読み込みも終わってから)
+	vkCmdPipelineBarrier(commandBuffer,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		0, 1, &barrier, 0, NULL, 0, NULL);
 
 	vkCmdFillBuffer(commandBuffer, m_statsBuffer.buffer, 0, VK_WHOLE_SIZE, 0);
+
+	// アニメーションで変わった物体データ。フェンスを待った後なので、GPU は送るためのバッファを使っていない
+	if (m_bAnimationChanged && m_pAnimationStaging != NULL)
+	{
+		memcpy(m_pAnimationStaging, m_animatedTransforms.data(), m_animatedTransforms.size() * sizeof(MDKObjectTransform));
+		std::vector<VkBufferCopy> regions(m_animatedObjects.size());
+		for (size_t i = 0; i < m_animatedObjects.size(); i++)
+		{
+			regions[i].srcOffset = (VkDeviceSize)i * sizeof(MDKObjectTransform);
+			regions[i].dstOffset = (VkDeviceSize)m_animatedObjects[i].nObject * sizeof(GPUObject);
+			regions[i].size = sizeof(MDKObjectTransform);
+		}
+		vkCmdCopyBuffer(commandBuffer, m_animationStaging.buffer, m_objectBuffer.buffer, (uint32_t)regions.size(), regions.data());
+		m_bAnimationChanged = false;
+	}
 	for (uint32_t nPass = 0; nPass < MDK_PASS_COUNT && m_nDrawCount > 0; nPass++)
 	{
 		VkBufferCopy region = { (VkDeviceSize)nPass * m_nDrawCount * sizeof(VkDrawIndexedIndirectCommand), 0,
@@ -2131,12 +2221,76 @@ void CMDKScene::BeginFrame(VkCommandBuffer commandBuffer)
 
 	// 前のフレーム : 見えていたかの書き込み (compute)、深度ピラミッドの読み書き (compute)、
 	//               間接描画コマンドの読み込み、インスタンスの物体番号の読み込み (頂点シェーダー)
-	// 今のフレーム : 統計の 0 クリアと間接描画コマンドのコピー (transfer)
+	// 今のフレーム : 統計の 0 クリアと間接描画コマンドのコピー、アニメーションの物体データのコピー (transfer)。
+	// 物体データはカリング (compute) と頂点シェーダーが読む
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 	vkCmdPipelineBarrier(commandBuffer,
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+}
+
+int CMDKScene::GetAnimationCount() const
+{
+	return m_nAnimationCount;
+}
+
+// CMDKglTF でノードの行列を計算し直し、動く物体の M と境界球 (と半透明の物体の並べ替えの位置) を更新する。
+// GPU が使っているデータには触らないので、いつ呼んでもよい (GPU には次の BeginFrame で送る)
+bool CMDKScene::UpdateAnimation(int nAnimation, double dTime)
+{
+	if (nAnimation < 0 || nAnimation >= m_nAnimationCount)
+	{
+		return false;
+	}
+	CMDKglTF* pglTF = CMDKglTF::GetInstance();
+	MDKglTFAnimation animation;
+	if (!pglTF->GetAnimation(nAnimation, &animation))
+	{
+		return false;
+	}
+
+	// 最初のキーフレームから最後のキーフレームまでを繰り返す
+	double dDuration = (double)animation.endTime - (double)animation.startTime;
+	float fTime = animation.startTime;
+	if (dDuration > 0.0 && dTime > 0.0)
+	{
+		fTime = (float)(animation.startTime + fmod(dTime, dDuration));
+	}
+	if (!pglTF->ApplyAnimation(nAnimation, fTime))
+	{
+		return false;
+	}
+
+	for (size_t i = 0; i < m_animatedObjects.size(); i++)
+	{
+		const MDKAnimatedObject& object = m_animatedObjects[i];
+		MDKglTFNode node;
+		if (!pglTF->GetNode(object.nNode, &node))
+		{
+			continue;
+		}
+		MDKObjectTransform& transform = m_animatedTransforms[i];
+		transform.M = m_World * glm::make_mat4(node.worldMatrix);	// LoadglTFModel と同じく、シーンの配置を掛ける
+		glm::vec3 wMin, wMax;
+		transform.Sphere = ComputeSphere(object.vLocalMin, object.vLocalMax, transform.M, &wMin, &wMax);
+	}
+	// 動く半透明の物体の、並べ替えの位置と表裏
+	if (!m_transparentAnimated.empty())
+	{
+		for (MDKTransparentDraw& draw : m_transparentDraws)
+		{
+			int nAnimated = m_transparentAnimated[draw.nDraw];
+			if (nAnimated >= 0)
+			{
+				const glm::mat4& M = m_animatedTransforms[nAnimated].M;
+				draw.center = glm::vec3(m_animatedTransforms[nAnimated].Sphere);
+				draw.bMirrored = glm::determinant(glm::mat3(M)) < 0.0f;
+			}
+		}
+	}
+	m_bAnimationChanged = true;
+	return true;
 }
 
 // 物体ごとに描くかどうかを compute シェーダーで決め、間接描画コマンドの instanceCount とインスタンスの物体番号を書く
@@ -2341,6 +2495,17 @@ void CMDKScene::Term()
 	}
 	DestroyBuffer(&m_visibilityBuffer);
 	DestroyBuffer(&m_statsBuffer);
+	if (m_pAnimationStaging != NULL)
+	{
+		vkUnmapMemory(device, m_animationStaging.memory);
+		m_pAnimationStaging = NULL;
+	}
+	DestroyBuffer(&m_animationStaging);
+	m_animatedObjects.clear();
+	m_animatedTransforms.clear();
+	m_transparentAnimated.clear();
+	m_nAnimationCount = 0;
+	m_bAnimationChanged = false;
 	m_batches.clear();
 	m_transparentDraws.clear();
 	m_nObjectCount = 0;

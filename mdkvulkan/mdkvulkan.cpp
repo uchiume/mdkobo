@@ -1437,3 +1437,13 @@ void CMDKVulkan::SetLodEnabled(bool bEnable)
 		m_p->m_pScene->SetLodEnabled(bEnable);
 	}
 }
+
+int CMDKVulkan::GetAnimationCount() const
+{
+	return (m_p->m_pScene != NULL) ? m_p->m_pScene->GetAnimationCount() : 0;
+}
+
+bool CMDKVulkan::UpdateAnimation(int nAnimation, double dTime)
+{
+	return m_p->m_pScene != NULL && m_p->m_pScene->UpdateAnimation(nAnimation, dTime);
+}

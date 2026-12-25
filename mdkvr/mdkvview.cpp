@@ -8,6 +8,9 @@
 #include <cmath>
 #include "mdkvview.h"
 
+// アニメーションの姿勢を更新する間隔 (秒)。描画は毎フレーム行うが、姿勢の計算と GPU への転送はこの間隔 (20 FPS) で行う
+static const double ANIMATION_INTERVAL = 0.05;
+
 CMdkvView::CMdkvView() :
 	m_hWnd(nullptr),
 	m_pVulkan(nullptr),
@@ -18,6 +21,9 @@ CMdkvView::CMdkvView() :
 	m_freq(),
 	m_fpsStart(),
 	m_nFrames(0),
+	m_nAnimation(0),
+	m_animationStart(),
+	m_dAnimationUpdated(0.0),
 	m_instance(XR_NULL_HANDLE),
 	m_systemId(XR_NULL_SYSTEM_ID),
 	m_session(XR_NULL_HANDLE),
@@ -180,6 +186,36 @@ void CMdkvView::ToggleLod()
 		m_pVulkan->SetLodEnabled(!m_pVulkan->IsLodEnabled());
 	}
 	ResetFrameRate();
+}
+
+// アニメーションを繰り返し再生する (mdkobo の CMDKView::UpdateAnimation と同じ)。最初のフレームからの経過時間が
+// 前の更新から ANIMATION_INTERVAL を越えたら、その時刻の姿勢にする。越えていなければ何もしない
+void CMdkvView::UpdateAnimation()
+{
+	if (m_freq.QuadPart == 0 || m_pVulkan->GetAnimationCount() <= m_nAnimation)
+	{
+		return;
+	}
+
+	LARGE_INTEGER now;
+	::QueryPerformanceCounter(&now);
+	if (m_animationStart.QuadPart == 0)
+	{
+		// 最初のフレームは時刻 0 の姿勢
+		m_animationStart = now;
+		m_dAnimationUpdated = 0.0;
+		m_pVulkan->UpdateAnimation(m_nAnimation, 0.0);
+		return;
+	}
+
+	double dElapsed = (double)(now.QuadPart - m_animationStart.QuadPart) / (double)m_freq.QuadPart;
+	if (dElapsed - m_dAnimationUpdated < ANIMATION_INTERVAL)
+	{
+		return;
+	}
+	// 更新の時刻は間隔の倍数にそろえる (描画のフレームの時刻がずれても、更新の間隔がずれていかないように)
+	m_dAnimationUpdated = floor(dElapsed / ANIMATION_INTERVAL) * ANIMATION_INTERVAL;
+	m_pVulkan->UpdateAnimation(m_nAnimation, dElapsed);
 }
 
 void CMdkvView::ResetFrameRate()
@@ -1087,6 +1123,9 @@ void CMdkvView::Draw()
 	{
 		ProcessVREvents();
 	}
+
+	// アニメーションの姿勢 (目を描かないフレームで更新したら、次に描くフレームで GPU に送る)
+	UpdateAnimation();
 
 	// OpenXR のフレームを始める
 	XrFrameState frameState{ XR_TYPE_FRAME_STATE };

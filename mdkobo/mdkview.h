@@ -24,6 +24,7 @@ public:
 private:
 	void Term();
 	void UpdateFrameRate();
+	void UpdateAnimation();
 	void ResetFrameRate();
 	void ToggleVSync();
 	void ToggleOcclusionCulling();
@@ -67,6 +68,11 @@ private:
 	LARGE_INTEGER m_freq;
 	LARGE_INTEGER m_fpsStart;
 	int m_nFrames;
+
+	// アニメーションの再生
+	int m_nAnimation;			// 再生するアニメーション
+	LARGE_INTEGER m_animationStart;	// 再生を始めた時刻 (QuadPart が 0 ならまだ始めていない)
+	double m_dAnimationUpdated;	// 最後に姿勢を更新した経過時間 (秒。ANIMATION_INTERVAL の倍数)
 
 	int m_nWidth;				// ウィンドウの大きさ
 	int m_nHeight;

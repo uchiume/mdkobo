@@ -21,6 +21,7 @@ This repository also contains [mdkvr](#mdkvr-vr-viewer), a VR viewer built with 
   - Vertex data and indices shared by several primitives are read once and uploaded to the GPU once
   - Each node is drawn with its world matrix, and each primitive with its material's base color and base color texture
   - Materials with the alpha mode `BLEND` are drawn transparent (see [Transparency](#transparency))
+  - Plays the first animation of the file in a loop (translation, rotation, and scale; see [Animation](#animation))
   - Texture images: PNG (decoded to RGBA with [LodePNG](https://github.com/lvandeve/lodepng)) and DDS (DXT1, DXT3, DXT5, uploaded compressed as BC1, BC2, BC3 with the mipmaps in the file, read in the same way as `loadDDS` in the [opengl-tutorial](https://www.opengl-tutorial.org/beginners-tutorials/tutorial-5-a-textured-cube/)). The format is detected from the image data, so a DDS file can be referenced from `uri`
 - GPU-driven rendering
   - The vertices and indices of all models are stored in one vertex buffer and one index buffer in device-local memory (VRAM). If a buffer does not fit in VRAM, it is placed in main memory instead, which the GPU reads over PCIe (see [GPU memory](#gpu-memory))
@@ -287,6 +288,15 @@ Objects whose material has the alpha mode `BLEND` are drawn transparent, with th
 
 The order is decided for whole objects, so transparent objects that intersect, or complex shapes that overlap themselves, may be blended in the wrong order.
 
+### Animation
+
+If the glTF file has animations, the first one is played in a loop, from its first keyframe to its last, in both mdkobo and mdkvr. Switching between animations is not available yet.
+
+- `translation`, `rotation`, and `scale` are animated, with `STEP`, `LINEAR` (spherical linear interpolation for rotations), and `CUBICSPLINE` interpolation. Morph target `weights`, and nodes written with a `matrix` (which glTF does not allow to animate), are not animated.
+- The pose is updated at a fixed rate of 20 updates per second, while the frames are still drawn at the full frame rate. When at least 0.05 seconds have passed since the last update, the pose at the current time is computed. Otherwise nothing is done, and the frame is drawn with the previous pose.
+- Only the objects that can move are updated: the objects of the animated nodes and of their descendants, which are found when the model is loaded. Their model matrices and bounding spheres are computed on the CPU (`CMDKglTF::ApplyAnimation` and `CMDKScene::UpdateAnimation`), and copied into the per-object storage buffer at the start of the next frame. Frames without an update copy nothing.
+- The LOD nodes of an animated `MSFT_lod` node move with it, but the bounding sphere used to select the level stays where it was when the model was loaded. The view fitted to the model at startup does not follow the animation either.
+
 ### Using the Vulkan validation layer
 
 The validation layer is not enabled in code. To use it, set these environment variables before starting the program:
@@ -318,7 +328,7 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkvulkan\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time). The matrices are selected by `gl_ViewIndex` (always 0 in mdkobo) |
 | `mdkvulkan\res\cull.comp` | Compute shader for the early and late culling passes (LOD selection, frustum culling, and occlusion culling). It counts the instances of the indirect draw commands and writes the instance lists |
 | `mdkvulkan\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
-| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF from a file or from the DLL's resources with the glTF SDK and returns materials, meshes, shared vertex data and indices, nodes (with `MSFT_lod`), textures, and decoded images (PNG and DDS) as plain structures, so that `mdkobo` does not need to link the glTF SDK |
+| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF from a file or from the DLL's resources with the glTF SDK and returns materials, meshes, shared vertex data and indices, nodes (with `MSFT_lod`), textures, decoded images (PNG and DDS), and animations as plain structures, so that `mdkobo` does not need to link the glTF SDK. `ApplyAnimation` sets the nodes to the pose of an animation at a given time |
 | `mdkgltf\mdkgltf.rc` | Resources of the DLL (the built-in cube). The resource type is `GLTF` and the name is the file name, so that the `uri`s in `Cube.gltf` find the other files |
 | `mdkgltf\res\Cube.gltf` / `Cube.bin` | Built-in cube model |
 | `mdkgltf\res\Cube.png` / `Cube.dds` | Built-in cube texture (`Cube.gltf` uses `Cube.png`) |
@@ -335,6 +345,7 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
   - Occlusion culling with a depth pyramid for each eye. An object is culled only when it is hidden from both eyes
   - Frustum culling with one frustum that contains the frusta of both eyes (including asymmetric fields of view), because both eyes use one culling result
   - `MSFT_lod` levels selected from the midpoint of the eyes, so that both eyes draw the same level
+- The same animation playback as mdkobo (see [Animation](#animation))
 - An emulation mode that runs without an HMD or OpenXR runtime
 
 Not available yet: anti-aliasing (MSAA; the depth pyramids are built from a single-sample depth buffer), and controller rendering and input.

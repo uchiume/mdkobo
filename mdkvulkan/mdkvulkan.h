@@ -177,6 +177,13 @@ public:
 	bool IsLodEnabled() const;
 	void SetLodEnabled(bool bEnable);
 
+	// 表示中の glTF のアニメーションの数 (動く物体がなければ 0)。シーンを読み込んだ後に呼ぶ
+	int GetAnimationCount() const;
+	// アニメーション nAnimation を、再生開始から dTime 秒の姿勢にする (アニメーションの長さで繰り返す)。
+	// 物体の位置は CPU で計算し、GPU には次の Draw / DrawStereo で送る。呼ぶたびに動く物体をすべて計算し直すので、
+	// 毎フレームではなく決めた間隔で呼ぶとよい
+	bool UpdateAnimation(int nAnimation, double dTime);
+
 private:
 	CMDKVulkan(void);
 	CMDKVulkan(const CMDKVulkan&) = delete;

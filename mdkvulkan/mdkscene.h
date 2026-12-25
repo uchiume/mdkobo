@@ -70,6 +70,11 @@ struct MDKDrawItem
 	// Lod = (下限, 上限 (負なら上限なし), LOD レベル, 0)。LOD グループに入っていない物体は (0, -1, 0, 0)
 	glm::vec4 LodSphere;
 	glm::vec4 Lod;
+	// アニメーション : 動く可能性のある物体 (glTF のアニメーションが動かすノードか、その子孫のノードの物体) は、
+	// そのノードの番号と、境界球を計算し直すための形状の範囲 (モデル座標の AABB)。動かない物体は nAnimatedNode = -1
+	int nAnimatedNode;
+	glm::vec3 vLocalMin;
+	glm::vec3 vLocalMax;
 };
 
 // 読み込んだモデル 1 つ分
@@ -97,6 +102,24 @@ struct MDKTransparentDraw
 	uint32_t nDraw;						// 間接描画コマンドの番号
 	glm::vec3 center;					// 並べ替えに使う位置 (ワールド座標の境界球の中心)
 	bool bMirrored;						// 鏡映を含む変換で、三角形の表と裏が入れ替わっている
+};
+
+// アニメーションで動く可能性のある物体 1 つ分
+struct MDKAnimatedObject
+{
+	uint32_t nObject;					// GPU の物体の番号 (m_objectBuffer の中の位置)
+	int nNode;							// 位置を決める glTF のノード
+	glm::vec3 vLocalMin;				// 形状の範囲 (モデル座標の AABB)
+	glm::vec3 vLocalMax;
+	bool bTransparent;					// 半透明 (並べ替えの位置 MDKTransparentDraw::center も更新する)
+};
+
+// GPU の物体データ (GPUObject) の先頭の部分。アニメーションで変わる M と Sphere を、間の BaseColor ごと送る
+struct MDKObjectTransform
+{
+	glm::mat4 M;
+	glm::vec4 BaseColor;
+	glm::vec4 Sphere;
 };
 
 // カリングの結果 (前のフレームの値)
@@ -168,6 +191,12 @@ public:
 	bool GetVisibleBounds(glm::vec3* pMin, glm::vec3* pMax) const;
 	void SetModelVisible(MDKModelType type, bool bVisible);
 
+	// アニメーション (コマンドラインで指定した glTF のもの)。アニメーションがなければ 0
+	int GetAnimationCount() const;
+	// アニメーション nAnimation を再生開始から dTime 秒の姿勢にする (アニメーションの長さで繰り返す)。
+	// 動く物体の位置と境界球を CPU で計算し直し、GPU には次の BeginFrame で送る
+	bool UpdateAnimation(int nAnimation, double dTime);
+
 private:
 	MDKVulkanContext m_context;
 	VkDescriptorSetLayout m_descriptorSetLayout;
@@ -205,6 +234,17 @@ private:
 	std::vector<MDKBatch> m_batches;			// 不透明の物体
 	std::vector<MDKTransparentDraw> m_transparentDraws;	// 半透明の物体 (Draw で奥から順に並べ替える)
 	uint32_t m_nObjectCount;
+
+	// アニメーション
+	int m_nAnimationCount;						// glTF のアニメーションの数 (動く物体がなければ 0)
+	std::vector<MDKAnimatedObject> m_animatedObjects;
+	std::vector<MDKObjectTransform> m_animatedTransforms;	// m_animatedObjects と同じ並びの、GPU に送るデータ
+	// 間接描画コマンドの番号 -> その半透明の物体の m_animatedObjects の番号 (-1 は動かない)。
+	// m_transparentDraws は Draw で並べ替わるので、コマンドの番号で探す。動く半透明の物体がなければ空
+	std::vector<int> m_transparentAnimated;
+	MDKBuffer m_animationStaging;				// m_animatedTransforms を GPU に送るためのバッファ (メインメモリ)
+	void* m_pAnimationStaging;					// m_animationStaging をマップしたアドレス
+	bool m_bAnimationChanged;					// UpdateAnimation で変わり、まだ GPU に送っていない
 	uint32_t m_nDrawCount;						// 1 パスの間接描画コマンドの数
 	VkDeviceSize m_nHostBufferBytes;			// VRAM に入らず、メインメモリに置いたバッファの大きさ
 	bool m_bOcclusion;

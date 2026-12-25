@@ -5,6 +5,7 @@
 #include <GLTFSDK/GLBResourceReader.h>
 #include <GLTFSDK/Deserialize.h>
 #include <GLTFSDK/MeshPrimitiveUtils.h>
+#include <GLTFSDK/AnimationUtils.h>
 #include <GLTFSDK/RapidJsonUtils.h>
 
 // KHR_draco_mesh_compression の展開 (Google Draco)。
@@ -34,6 +35,7 @@ namespace fs = std::experimental::filesystem;
 #include <iostream>
 
 #include <algorithm>
+#include <cmath>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -260,6 +262,10 @@ struct CMDKglTF::MDKglTFData
         std::vector<int> children;
         std::vector<int> lods;                  // MSFT_lod の ids (LOD 1, 2, ...)
         std::vector<float> screenCoverages;     // extras の MSFT_screencoverage
+        bool bMatrix;                           // matrix で書かれている (アニメーションでは動かさない)
+        float restTranslation[3];               // ファイルの TRS (アニメーションを止めたときに戻す値)
+        float restRotation[4];
+        float restScale[3];
         MDKglTFNode view;                       // 呼び出し側に返す形
     };
 
@@ -276,6 +282,46 @@ struct CMDKglTF::MDKglTFData
 
     std::vector<MDKglTFTexture> textures;
     std::vector<Image> images;
+
+    struct AnimationSampler
+    {
+        std::vector<float> times;
+        std::vector<float> values;
+    };
+
+    struct Animation
+    {
+        std::string name;
+        std::vector<AnimationSampler> samplers; // glTF の samplers と同じ順番
+        std::vector<MDKglTFAnimationSampler> samplerViews;  // samplers を指す、呼び出し側に返す形
+        std::vector<MDKglTFAnimationChannel> channels;
+        MDKglTFAnimation view;                  // 呼び出し側に返す形
+    };
+
+    std::vector<Animation> animations;
+    int nAppliedAnimation = -1;                 // 最後に ApplyAnimation で適用したアニメーション (なければ -1)
+
+    // 読み込み (LoadModel からこの順番で呼ぶ)
+    void ReadMaterials(const Document& document);
+    void ReadMeshes(const Document& document, const GLTFResourceReader& reader);
+    // ReadMeshes が使う
+    struct PrimitiveCache;
+    bool ReadDracoPrimitive(const Document& document, const GLTFResourceReader& reader, const MeshPrimitive& primitive,
+        PrimitiveCache& cache, Primitive& data);
+    void ReadAccessorPrimitive(const Document& document, const GLTFResourceReader& reader, const MeshPrimitive& primitive,
+        PrimitiveCache& cache, Primitive& data);
+    void SetMeshViews();
+
+    void ReadNodes(const Document& document);
+    void ReadRootNodes(const Document& document);
+    void ComputeWorldMatrices();
+    void ReadAnimations(const Document& document, const GLTFResourceReader& reader);
+    void ReadTextures(const Document& document);
+    void ReadImages(const Document& document, const GLTFResourceReader& reader);
+
+    // アニメーションの再生 (ApplyAnimation から呼ぶ)
+    void ResetAnimatedNodes(int nAnimation);
+    void UpdateWorldMatrices(const std::vector<int>& changed);
 };
 
 namespace
@@ -443,6 +489,187 @@ namespace
             return -1;
         }
         return (int)container.GetIndex(id);
+    }
+
+    // glTF の animation の path。知らないものは false
+    bool ConvertAnimationPath(TargetPath path, MDKglTFAnimationPath& result)
+    {
+        switch (path)
+        {
+        case TARGET_TRANSLATION:
+            result = MDKGLTF_PATH_TRANSLATION;
+            return true;
+        case TARGET_ROTATION:
+            result = MDKGLTF_PATH_ROTATION;
+            return true;
+        case TARGET_SCALE:
+            result = MDKGLTF_PATH_SCALE;
+            return true;
+        case TARGET_WEIGHTS:
+            result = MDKGLTF_PATH_WEIGHTS;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // animation.samplers の 1 つを読む。読めなければ (accessor が不正など) nKeyCount を 0 にする
+    void ReadAnimationSampler(const Document& document, const GLTFResourceReader& reader, const AnimationSampler& src,
+        std::vector<float>& times, std::vector<float>& values, MDKglTFAnimationSampler& view)
+    {
+        switch (src.interpolation)
+        {
+        case INTERPOLATION_STEP:
+            view.interpolation = MDKGLTF_INTERPOLATION_STEP;
+            break;
+        case INTERPOLATION_CUBICSPLINE:
+            view.interpolation = MDKGLTF_INTERPOLATION_CUBICSPLINE;
+            break;
+        default:
+            view.interpolation = MDKGLTF_INTERPOLATION_LINEAR;   // 既定値
+            break;
+        }
+        view.nKeyCount = 0;
+        view.nComponentCount = 0;
+        view.pTimes = NULL;
+        view.pValues = NULL;
+
+        try
+        {
+            // 時刻は float のスカラー。値は正規化された整数でもよい (KHR_mesh_quantization) ので float にして読む
+            times = AnimationUtils::GetKeyframeTimes(document, reader, src);
+            values = reader.ReadFloatData(document, document.accessors.Get(src.outputAccessorId));
+        } catch (const std::exception&) {
+            times.clear();
+            values.clear();
+            return;
+        }
+
+        // 値の数は キーフレームの数 * 成分の数 (CUBICSPLINE はその 3 倍)。時刻は昇順でなければならない
+        const size_t nPerKey = (view.interpolation == MDKGLTF_INTERPOLATION_CUBICSPLINE) ? 3 : 1;
+        bool bValid = !times.empty() && !values.empty() && values.size() % (times.size() * nPerKey) == 0;
+        for (size_t k = 1; bValid && k < times.size(); k++)
+        {
+            bValid = times[k - 1] < times[k];
+        }
+        if (!bValid)
+        {
+            times.clear();
+            values.clear();
+            return;
+        }
+        view.nKeyCount = (unsigned int)times.size();
+        view.nComponentCount = (unsigned int)(values.size() / (times.size() * nPerKey));
+    }
+
+    // クォータニオン (xyzw) を正規化する。長さ 0 なら回転なしにする
+    void NormalizeQuaternion(float q[4])
+    {
+        float len = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+        if (len <= 0.0f)
+        {
+            q[0] = q[1] = q[2] = 0.0f;
+            q[3] = 1.0f;
+            return;
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            q[i] /= len;
+        }
+    }
+
+    // 球面線形補間 (glTF の LINEAR の回転)。短い方の向きに回る
+    void Slerp(const float a[4], const float b[4], float t, float out[4])
+    {
+        float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+        float sign = 1.0f;
+        if (d < 0.0f)
+        {
+            d = -d;
+            sign = -1.0f;
+        }
+        float wa = 1.0f - t;
+        float wb = t;
+        if (d < 0.9995f)
+        {
+            // ほぼ同じ向きでなければ球面上で補間する (同じ向きに近いときは線形補間して正規化する)
+            float theta = acosf(d);
+            float s = sinf(theta);
+            wa = sinf((1.0f - t) * theta) / s;
+            wb = sinf(t * theta) / s;
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            out[i] = wa * a[i] + wb * sign * b[i];
+        }
+        NormalizeQuaternion(out);
+    }
+
+    // サンプラーの時刻 t の値を out (nComponentCount 個) に入れる。bRotation なら回転 (クォータニオン) として補間する
+    void SampleAnimation(const MDKglTFAnimationSampler& sampler, float t, bool bRotation, float* out)
+    {
+        const unsigned int n = sampler.nComponentCount;
+        const bool bCubic = sampler.interpolation == MDKGLTF_INTERPOLATION_CUBICSPLINE;
+        // キーフレーム k の値 (CUBICSPLINE は 入りの接線, 値, 出の接線 の順に並んでいる)
+        auto value = [&](unsigned int k) { return sampler.pValues + (bCubic ? (k * 3 + 1) * n : k * n); };
+
+        const unsigned int nLast = sampler.nKeyCount - 1;
+        if (t <= sampler.pTimes[0] || nLast == 0)
+        {
+            memcpy(out, value(0), sizeof(float) * n);
+        }
+        else if (t >= sampler.pTimes[nLast])
+        {
+            memcpy(out, value(nLast), sizeof(float) * n);
+        }
+        else
+        {
+            // t を含む区間 [k, k + 1]
+            unsigned int k = (unsigned int)(std::upper_bound(sampler.pTimes, sampler.pTimes + sampler.nKeyCount, t) - sampler.pTimes) - 1;
+            const float t0 = sampler.pTimes[k];
+            const float dt = sampler.pTimes[k + 1] - t0;
+            const float u = (t - t0) / dt;
+            const float* v0 = value(k);
+            const float* v1 = value(k + 1);
+            switch (sampler.interpolation)
+            {
+            case MDKGLTF_INTERPOLATION_STEP:
+                memcpy(out, v0, sizeof(float) * n);
+                break;
+            case MDKGLTF_INTERPOLATION_CUBICSPLINE:
+            {
+                // エルミート曲線。接線には区間の長さを掛ける (glTF 仕様の付録 C)
+                const float* outTangent0 = v0 + n;
+                const float* inTangent1 = v1 - n;
+                const float u2 = u * u;
+                const float u3 = u2 * u;
+                const float h00 = 2.0f * u3 - 3.0f * u2 + 1.0f;
+                const float h10 = u3 - 2.0f * u2 + u;
+                const float h01 = -2.0f * u3 + 3.0f * u2;
+                const float h11 = u3 - u2;
+                for (unsigned int i = 0; i < n; i++)
+                {
+                    out[i] = h00 * v0[i] + h10 * dt * outTangent0[i] + h01 * v1[i] + h11 * dt * inTangent1[i];
+                }
+                break;
+            }
+            default:
+                if (bRotation && n == 4)
+                {
+                    Slerp(v0, v1, u, out);
+                    return;
+                }
+                for (unsigned int i = 0; i < n; i++)
+                {
+                    out[i] = v0[i] + (v1[i] - v0[i]) * u;
+                }
+                break;
+            }
+        }
+        if (bRotation && n == 4)
+        {
+            NormalizeQuaternion(out);
+        }
     }
 
     // 行列はすべて列優先 (glTF と同じ)。m[列 * 4 + 行]
@@ -630,6 +857,669 @@ namespace
             return MDKGLTF_ALPHA_OPAQUE;
         }
     }
+
+    // .gltf か .glb を開いて manifest (JSON) を読み、リソースを読む reader を返す
+    std::unique_ptr<GLTFResourceReader> OpenResourceReader(std::unique_ptr<IStreamReader> streamReader, const fs::path& pathFile, std::string& manifest)
+    {
+        fs::path pathFileExt = pathFile.extension();
+
+        auto MakePathExt = [](const std::string& ext)
+        {
+            return "." + ext;
+        };
+
+        std::unique_ptr<GLTFResourceReader> resourceReader;
+
+        // If the file has a '.gltf' extension then create a GLTFResourceReader
+        if (pathFileExt == MakePathExt(GLTF_EXTENSION))
+        {
+            auto gltfStream = streamReader->GetInputStream(pathFile.u8string()); // Pass a UTF-8 encoded filename to GetInputString
+            auto gltfResourceReader = std::make_unique<GLTFResourceReader>(std::move(streamReader));
+
+            std::stringstream manifestStream;
+
+            // Read the contents of the glTF file into a string using a std::stringstream
+            manifestStream << gltfStream->rdbuf();
+            manifest = manifestStream.str();
+
+            resourceReader = std::move(gltfResourceReader);
+        }
+
+        // If the file has a '.glb' extension then create a GLBResourceReader. This class derives
+        // from GLTFResourceReader and adds support for reading manifests from a GLB container's
+        // JSON chunk and resource data from the binary chunk.
+        if (pathFileExt == MakePathExt(GLB_EXTENSION))
+        {
+            auto glbStream = streamReader->GetInputStream(pathFile.u8string()); // Pass a UTF-8 encoded filename to GetInputString
+            auto glbResourceReader = std::make_unique<GLBResourceReader>(std::move(streamReader), std::move(glbStream));
+
+            manifest = glbResourceReader->GetJson(); // Get the manifest from the JSON chunk
+
+            resourceReader = std::move(glbResourceReader);
+        }
+
+        return resourceReader;   // どちらの拡張子でもなければ NULL
+    }
+}
+
+// マテリアルを読む
+void CMDKglTF::MDKglTFData::ReadMaterials(const Document& document)
+{
+    materials.resize(document.materials.Size());
+    for (size_t i = 0; i < document.materials.Size(); i++)
+    {
+        const Microsoft::glTF::Material& src = document.materials[i];
+        Material& dst = materials[i];
+        MDKglTFMaterial& mat = dst.material;
+        dst.name = src.name;
+
+        mat.pszName = NULL;
+        mat.baseColorFactor[0] = src.metallicRoughness.baseColorFactor.r;
+        mat.baseColorFactor[1] = src.metallicRoughness.baseColorFactor.g;
+        mat.baseColorFactor[2] = src.metallicRoughness.baseColorFactor.b;
+        mat.baseColorFactor[3] = src.metallicRoughness.baseColorFactor.a;
+        mat.nBaseColorTexture = GetIndexFromId(document.textures, src.metallicRoughness.baseColorTexture.textureId);
+        mat.nBaseColorTexCoord = (int)src.metallicRoughness.baseColorTexture.texCoord;
+        mat.metallicFactor = src.metallicRoughness.metallicFactor;
+        mat.roughnessFactor = src.metallicRoughness.roughnessFactor;
+        mat.nMetallicRoughnessTexture = GetIndexFromId(document.textures, src.metallicRoughness.metallicRoughnessTexture.textureId);
+        mat.nMetallicRoughnessTexCoord = (int)src.metallicRoughness.metallicRoughnessTexture.texCoord;
+
+        mat.nNormalTexture = GetIndexFromId(document.textures, src.normalTexture.textureId);
+        mat.nNormalTexCoord = (int)src.normalTexture.texCoord;
+        mat.normalScale = src.normalTexture.scale;
+        mat.nOcclusionTexture = GetIndexFromId(document.textures, src.occlusionTexture.textureId);
+        mat.nOcclusionTexCoord = (int)src.occlusionTexture.texCoord;
+        mat.occlusionStrength = src.occlusionTexture.strength;
+        mat.nEmissiveTexture = GetIndexFromId(document.textures, src.emissiveTexture.textureId);
+        mat.nEmissiveTexCoord = (int)src.emissiveTexture.texCoord;
+        mat.emissiveFactor[0] = src.emissiveFactor.r;
+        mat.emissiveFactor[1] = src.emissiveFactor.g;
+        mat.emissiveFactor[2] = src.emissiveFactor.b;
+
+        mat.alphaMode = ConvertAlphaMode(src.alphaMode);
+        mat.alphaCutoff = src.alphaCutoff;
+        mat.bDoubleSided = src.doubleSided;
+    }
+}
+
+// ReadMeshes で同じデータを 2 回読まないための表
+struct CMDKglTF::MDKglTFData::PrimitiveCache
+{
+    // POSITION, NORMAL, TEXCOORD_0 の accessor ID の組み合わせ -> vertexData のインデックス
+    std::map<std::tuple<std::string, std::string, std::string>, int> vertexDataMap;
+    // indices の accessor ID (なければ POSITION の accessor ID), モード -> indexData のインデックス
+    std::map<std::tuple<std::string, std::string, int>, int> indexDataMap;
+    // KHR_draco_mesh_compression の bufferView ID -> vertexData と indexData のインデックス
+    std::map<std::string, std::pair<int, int>> dracoDataMap;
+};
+
+// メッシュを読む。頂点データとインデックスデータは、同じ accessor (Draco なら同じ bufferView) を 1 回だけ読む
+void CMDKglTF::MDKglTFData::ReadMeshes(const Document& document, const GLTFResourceReader& reader)
+{
+    PrimitiveCache cache;
+    meshes.resize(document.meshes.Size());
+    for (size_t i = 0; i < document.meshes.Size(); i++)
+    {
+        const Microsoft::glTF::Mesh& src = document.meshes[i];
+        Mesh& dst = meshes[i];
+        dst.name = src.name;
+        dst.primitives.resize(src.primitives.size());
+
+        for (size_t j = 0; j < src.primitives.size(); j++)
+        {
+            const MeshPrimitive& primitive = src.primitives[j];
+            Primitive& data = dst.primitives[j];
+            data.nMaterial = GetIndexFromId(document.materials, primitive.materialId);
+            if (!ReadDracoPrimitive(document, reader, primitive, cache, data))
+            {
+                ReadAccessorPrimitive(document, reader, primitive, cache, data);
+            }
+        }
+    }
+    SetMeshViews();
+}
+
+// Draco で圧縮された primitive は、accessor ではなく拡張の bufferView から頂点とインデックスを一緒に取り出す。
+// Draco で圧縮されていなければ何もせずに false を返す
+bool CMDKglTF::MDKglTFData::ReadDracoPrimitive(const Document& document, const GLTFResourceReader& reader, const MeshPrimitive& primitive,
+    PrimitiveCache& cache, Primitive& data)
+{
+    DracoPrimitive draco;
+    if (!GetDracoPrimitive(document, primitive, draco))
+    {
+        return false;
+    }
+
+    auto itDraco = cache.dracoDataMap.find(draco.bufferViewId);
+    if (itDraco != cache.dracoDataMap.end())
+    {
+        data.nVertexData = itDraco->second.first;
+        data.nIndexData = itDraco->second.second;
+        return true;
+    }
+
+    VertexData vertex;
+    std::vector<unsigned int> indices;
+    DecodeDracoPrimitive(document, reader, draco, vertex.positions, vertex.normals, vertex.texCoords, indices);
+
+    data.nVertexData = (int)vertexData.size();
+    vertexData.push_back(std::move(vertex));
+
+    // 面があれば三角形リスト (Draco は三角形と点群だけを扱う)
+    data.nIndexData = -1;
+    if (!indices.empty() && (primitive.mode == MESH_TRIANGLES || primitive.mode == MESH_TRIANGLE_STRIP || primitive.mode == MESH_TRIANGLE_FAN))
+    {
+        data.nIndexData = (int)indexData.size();
+        indexData.push_back(std::move(indices));
+    }
+    cache.dracoDataMap[draco.bufferViewId] = std::make_pair(data.nVertexData, data.nIndexData);
+    return true;
+}
+
+// accessor で書かれた primitive の頂点とインデックスを読む
+void CMDKglTF::MDKglTFData::ReadAccessorPrimitive(const Document& document, const GLTFResourceReader& reader, const MeshPrimitive& primitive,
+    PrimitiveCache& cache, Primitive& data)
+{
+    std::string positionId = primitive.GetAttributeAccessorId(ACCESSOR_POSITION);
+    std::string normalId;
+    std::string texCoordId;
+    primitive.TryGetAttributeAccessorId(ACCESSOR_NORMAL, normalId);
+    primitive.TryGetAttributeAccessorId(ACCESSOR_TEXCOORD_0, texCoordId);
+
+    auto key = std::make_tuple(positionId, normalId, texCoordId);
+    auto it = cache.vertexDataMap.find(key);
+    if (it != cache.vertexDataMap.end())
+    {
+        // 前の primitive と同じ頂点データ
+        data.nVertexData = it->second;
+    }
+    else
+    {
+        VertexData vertex;
+        vertex.positions = MeshPrimitiveUtils::GetPositions(document, reader, document.accessors.Get(positionId));
+        if (!normalId.empty())
+        {
+            vertex.normals = MeshPrimitiveUtils::GetNormals(document, reader, document.accessors.Get(normalId));
+        }
+        if (!texCoordId.empty())
+        {
+            vertex.texCoords = MeshPrimitiveUtils::GetTexCoords(document, reader, document.accessors.Get(texCoordId));
+        }
+        data.nVertexData = (int)vertexData.size();
+        vertexData.push_back(std::move(vertex));
+        cache.vertexDataMap[key] = data.nVertexData;
+    }
+
+    data.nIndexData = -1;
+    if (primitive.mode == MESH_TRIANGLES || primitive.mode == MESH_TRIANGLE_STRIP || primitive.mode == MESH_TRIANGLE_FAN)
+    {
+        // 同じ indices の accessor (インデックスがなければ同じ POSITION の accessor) とモードなら同じ三角形リストになる
+        auto indexKey = std::make_tuple(primitive.indicesAccessorId, primitive.indicesAccessorId.empty() ? positionId : std::string(),
+            (int)primitive.mode);
+        auto itIndex = cache.indexDataMap.find(indexKey);
+        if (itIndex != cache.indexDataMap.end())
+        {
+            data.nIndexData = itIndex->second;
+        }
+        else
+        {
+            // インデックスがない場合は 0, 1, 2, ... を作ってくれる
+            std::vector<uint32_t> indices = MeshPrimitiveUtils::GetTriangulatedIndices32(document, reader, primitive);
+            data.nIndexData = (int)indexData.size();
+            indexData.emplace_back(indices.begin(), indices.end());
+            cache.indexDataMap[indexKey] = data.nIndexData;
+        }
+    }
+}
+
+// 頂点データとメッシュの、呼び出し側に返す形を作る。配列のサイズが決まってから (ReadMeshes の最後に) 呼ぶ
+void CMDKglTF::MDKglTFData::SetMeshViews()
+{
+    for (VertexData& vertex : vertexData)
+    {
+        vertex.view.nVertexCount = (unsigned int)(vertex.positions.size() / 3);
+        vertex.view.pPositions = vertex.positions.empty() ? NULL : vertex.positions.data();
+        vertex.view.pNormals = vertex.normals.empty() ? NULL : vertex.normals.data();
+        vertex.view.pTexCoords = vertex.texCoords.empty() ? NULL : vertex.texCoords.data();
+    }
+    for (Mesh& mesh : meshes)
+    {
+        mesh.views.resize(mesh.primitives.size());
+        for (size_t j = 0; j < mesh.primitives.size(); j++)
+        {
+            const Primitive& data = mesh.primitives[j];
+            const MDKglTFVertexData& vertex = vertexData[data.nVertexData].view;
+            MDKglTFPrimitive& view = mesh.views[j];
+            view.nVertexData = data.nVertexData;
+            view.nVertexCount = vertex.nVertexCount;
+            view.pPositions = vertex.pPositions;
+            view.pNormals = vertex.pNormals;
+            view.pTexCoords = vertex.pTexCoords;
+            view.nIndexCount = 0;
+            view.pIndices = NULL;
+            view.nIndexData = -1;
+            if (data.nIndexData >= 0 && !indexData[data.nIndexData].empty())
+            {
+                const std::vector<unsigned int>& indices = indexData[data.nIndexData];
+                view.nIndexCount = (unsigned int)indices.size();
+                view.pIndices = indices.data();
+                view.nIndexData = data.nIndexData;
+            }
+            view.nMaterial = data.nMaterial;
+        }
+    }
+}
+
+// ノードを読む (変換、子、MSFT_lod、MSFT_screencoverage)。親は子から決める
+void CMDKglTF::MDKglTFData::ReadNodes(const Document& document)
+{
+    nodes.resize(document.nodes.Size());
+    for (size_t i = 0; i < document.nodes.Size(); i++)
+    {
+        const Microsoft::glTF::Node& src = document.nodes[i];
+        Node& dst = nodes[i];
+        MDKglTFNode& view = dst.view;
+        dst.name = src.name;
+
+        view.nParent = -1;
+        view.nMesh = GetIndexFromId(document.meshes, src.meshId);
+        view.translation[0] = src.translation.x;
+        view.translation[1] = src.translation.y;
+        view.translation[2] = src.translation.z;
+        view.rotation[0] = src.rotation.x;
+        view.rotation[1] = src.rotation.y;
+        view.rotation[2] = src.rotation.z;
+        view.rotation[3] = src.rotation.w;
+        view.scale[0] = src.scale.x;
+        view.scale[1] = src.scale.y;
+        view.scale[2] = src.scale.z;
+
+        memcpy(dst.restTranslation, view.translation, sizeof(dst.restTranslation));
+        memcpy(dst.restRotation, view.rotation, sizeof(dst.restRotation));
+        memcpy(dst.restScale, view.scale, sizeof(dst.restScale));
+
+        // matrix と TRS はどちらか一方だけが指定される
+        dst.bMatrix = src.GetTransformationType() == TRANSFORMATION_MATRIX;
+        if (dst.bMatrix)
+        {
+            memcpy(view.localMatrix, src.matrix.values.data(), sizeof(view.localMatrix));
+        }
+        else
+        {
+            MakeMatrixFromTRS(view.translation, view.rotation, view.scale, view.localMatrix);
+        }
+
+        for (const std::string& childId : src.children)
+        {
+            int nChild = GetIndexFromId(document.nodes, childId);
+            if (nChild >= 0)
+            {
+                dst.children.push_back(nChild);
+            }
+        }
+
+        // MSFT_lod : ids は LOD 1, 2, ... のノード。範囲外と自分自身は使わない
+        std::vector<double> values;
+        auto itLod = src.extensions.find("MSFT_lod");
+        if (itLod != src.extensions.end() && ReadNumberArray(itLod->second, "ids", values))
+        {
+            for (double value : values)
+            {
+                int nLod = (int)value;
+                if (nLod >= 0 && nLod < (int)document.nodes.Size() && nLod != (int)i)
+                {
+                    dst.lods.push_back(nLod);
+                }
+            }
+        }
+        if (!src.extras.empty() && ReadNumberArray(src.extras, "MSFT_screencoverage", values))
+        {
+            for (double value : values)
+            {
+                dst.screenCoverages.push_back((float)value);
+            }
+        }
+    }
+    for (size_t i = 0; i < nodes.size(); i++)
+    {
+        Node& node = nodes[i];
+        for (int nChild : node.children)
+        {
+            nodes[nChild].view.nParent = (int)i;
+        }
+        node.view.pszName = node.name.c_str();
+        node.view.nChildCount = (unsigned int)node.children.size();
+        node.view.pChildren = node.children.empty() ? NULL : node.children.data();
+        node.view.nLodCount = (unsigned int)node.lods.size();
+        node.view.pLods = node.lods.empty() ? NULL : node.lods.data();
+        node.view.nScreenCoverageCount = (unsigned int)node.screenCoverages.size();
+        node.view.pScreenCoverages = node.screenCoverages.empty() ? NULL : node.screenCoverages.data();
+    }
+}
+
+// ルートノード : デフォルトのシーン、なければ最初のシーン、シーンがなければ親のないノード。ReadNodes の後に呼ぶ
+void CMDKglTF::MDKglTFData::ReadRootNodes(const Document& document)
+{
+    const Scene* pScene = NULL;
+    if (document.HasDefaultScene())
+    {
+        pScene = &document.GetDefaultScene();
+    }
+    else if (document.scenes.Size() > 0)
+    {
+        pScene = &document.scenes[0];
+    }
+    if (pScene != NULL)
+    {
+        for (const std::string& nodeId : pScene->nodes)
+        {
+            int nNode = GetIndexFromId(document.nodes, nodeId);
+            if (nNode >= 0)
+            {
+                rootNodes.push_back(nNode);
+            }
+        }
+    }
+    else
+    {
+        for (size_t i = 0; i < nodes.size(); i++)
+        {
+            if (nodes[i].view.nParent < 0)
+            {
+                rootNodes.push_back((int)i);
+            }
+        }
+    }
+}
+
+// ノードのワールド行列を計算する。ReadNodes の後に呼ぶ
+void CMDKglTF::MDKglTFData::ComputeWorldMatrices()
+{
+    // ワールド行列 : 親のないノードから順に 親のワールド行列 * ローカル行列
+    std::vector<bool> visited(nodes.size(), false);
+    auto propagate = [this, &visited](std::vector<int>& stack)
+    {
+        while (!stack.empty())
+        {
+            int nNode = stack.back();
+            stack.pop_back();
+            if (visited[nNode])
+            {
+                continue;   // 不正なファイルで循環していても止まるように
+            }
+            visited[nNode] = true;
+            const Node& node = nodes[nNode];
+            for (int nChild : node.children)
+            {
+                MDKglTFNode& child = nodes[nChild].view;
+                MultiplyMatrix(node.view.worldMatrix, child.localMatrix, child.worldMatrix);
+                stack.push_back(nChild);
+            }
+        }
+    };
+    std::vector<int> stack;
+    for (size_t i = 0; i < nodes.size(); i++)
+    {
+        if (nodes[i].view.nParent < 0)
+        {
+            memcpy(nodes[i].view.worldMatrix, nodes[i].view.localMatrix, sizeof(float) * 16);
+            stack.push_back((int)i);
+        }
+    }
+    propagate(stack);
+
+    // MSFT_lod : 親のない LOD ノードは、元のノードの親の下に置いたときのワールド行列にし、子孫も計算し直す
+    for (size_t i = 0; i < nodes.size(); i++)
+    {
+        const Node& node = nodes[i];
+        if (node.view.nParent < 0)
+        {
+            continue;   // 元のノードがルートなら、LOD ノードもルートのまま (ワールド行列 = ローカル行列)
+        }
+        const MDKglTFNode& parent = nodes[node.view.nParent].view;
+        for (int nLod : node.lods)
+        {
+            MDKglTFNode& lod = nodes[nLod].view;
+            if (lod.nParent >= 0)
+            {
+                continue;
+            }
+            std::vector<int> subtree(1, nLod);
+            std::vector<int> work(1, nLod);
+            while (!work.empty())
+            {
+                int n = work.back();
+                work.pop_back();
+                visited[n] = false;
+                for (int nChild : nodes[n].children)
+                {
+                    if (visited[nChild])
+                    {
+                        work.push_back(nChild);
+                    }
+                }
+            }
+            MultiplyMatrix(parent.worldMatrix, lod.localMatrix, lod.worldMatrix);
+            propagate(subtree);
+        }
+    }
+
+    for (size_t i = 0; i < nodes.size(); i++)
+    {
+        if (!visited[i])
+        {
+            SetIdentity(nodes[i].view.worldMatrix);
+        }
+    }
+}
+
+// テクスチャとサンプラーを読む
+void CMDKglTF::MDKglTFData::ReadTextures(const Document& document)
+{
+    textures.resize(document.textures.Size());
+    for (size_t i = 0; i < document.textures.Size(); i++)
+    {
+        const Texture& src = document.textures[i];
+        MDKglTFTexture& dst = textures[i];
+        dst.nImage = GetIndexFromId(document.images, src.imageId);
+        dst.nMagFilter = -1;
+        dst.nMinFilter = -1;
+        dst.nWrapS = -1;
+        dst.nWrapT = -1;
+        if (!src.samplerId.empty() && document.samplers.Has(src.samplerId))
+        {
+            const Sampler& sampler = document.samplers.Get(src.samplerId);
+            dst.nMagFilter = sampler.magFilter.HasValue() ? (int)sampler.magFilter.Get() : -1;
+            dst.nMinFilter = sampler.minFilter.HasValue() ? (int)sampler.minFilter.Get() : -1;
+            dst.nWrapS = (int)sampler.wrapS;
+            dst.nWrapT = (int)sampler.wrapT;
+        }
+    }
+}
+
+// 画像を読む (uri のファイル、data URI、bufferView)。読めない画像があっても、ほかのデータは使えるので続ける
+void CMDKglTF::MDKglTFData::ReadImages(const Document& document, const GLTFResourceReader& reader)
+{
+    images.resize(document.images.Size());
+    for (size_t i = 0; i < document.images.Size(); i++)
+    {
+        const Microsoft::glTF::Image& src = document.images[i];
+        Image& dst = images[i];
+        dst.name = src.name;
+        dst.uri = (src.uri.compare(0, 5, "data:") == 0) ? std::string() : src.uri;
+
+        DecodedImage decoded;
+        try
+        {
+            std::vector<uint8_t> data = reader.ReadBinaryData(document, src);
+            DecodeImage(data, decoded);
+        } catch (const std::exception&) {
+            decoded = DecodedImage();
+        }
+        dst.pixels.swap(decoded.pixels);
+
+        MDKglTFImage& view = dst.view;
+        view.pszName = dst.name.c_str();
+        view.pszUri = dst.uri.c_str();
+        view.format = dst.pixels.empty() ? MDKGLTF_IMAGE_NONE : decoded.format;
+        view.nWidth = decoded.nWidth;
+        view.nHeight = decoded.nHeight;
+        view.nMipCount = dst.pixels.empty() ? 0 : decoded.nMipCount;
+        view.nDataSize = (unsigned int)dst.pixels.size();
+        view.pData = dst.pixels.empty() ? NULL : dst.pixels.data();
+    }
+}
+
+// アニメーションを読む。channel のノードはノードのインデックスにするので、document のノードと同じ順番で読んだ後に呼ぶ。
+// 読めないサンプラーや使えない channel があっても、モデルの表示はできるので飛ばして続ける
+void CMDKglTF::MDKglTFData::ReadAnimations(const Document& document, const GLTFResourceReader& reader)
+{
+    animations.resize(document.animations.Size());
+    for (size_t i = 0; i < document.animations.Size(); i++)
+    {
+        const Microsoft::glTF::Animation& src = document.animations[i];    // このスコープでは Animation は MDKglTFData::Animation
+        Animation& dst = animations[i];
+        dst.name = src.name;
+
+        dst.samplers.resize(src.samplers.Size());
+        dst.samplerViews.resize(src.samplers.Size());
+        for (size_t j = 0; j < src.samplers.Size(); j++)
+        {
+            ReadAnimationSampler(document, reader, src.samplers[j], dst.samplers[j].times, dst.samplers[j].values, dst.samplerViews[j]);
+        }
+
+        for (size_t j = 0; j < src.channels.Size(); j++)
+        {
+            const AnimationChannel& channel = src.channels[j];
+            MDKglTFAnimationChannel view;
+            view.nSampler = GetIndexFromId(src.samplers, channel.samplerId);
+            view.nNode = GetIndexFromId(document.nodes, channel.target.nodeId);
+            if (view.nSampler < 0 || view.nNode < 0 || !ConvertAnimationPath(channel.target.path, view.path))
+            {
+                continue;   // ノードのない channel (拡張で対象を指定するもの) や、知らない path
+            }
+            // 値の数が path に合わなければ使えない (weights はノードのメッシュのターゲットの数だが、モーフは未対応なので調べない)
+            const MDKglTFAnimationSampler& sampler = dst.samplerViews[view.nSampler];
+            unsigned int nExpected = (view.path == MDKGLTF_PATH_ROTATION) ? 4 : (view.path == MDKGLTF_PATH_WEIGHTS) ? 0 : 3;
+            if (sampler.nKeyCount == 0 || (nExpected != 0 && sampler.nComponentCount != nExpected))
+            {
+                continue;
+            }
+            dst.channels.push_back(view);
+        }
+    }
+    // 配列のサイズが決まってからポインタを取る
+    for (Animation& animation : animations)
+    {
+        MDKglTFAnimation& view = animation.view;
+        view.pszName = animation.name.c_str();
+        view.nChannelCount = (unsigned int)animation.channels.size();
+        view.pChannels = animation.channels.empty() ? NULL : animation.channels.data();
+        for (size_t j = 0; j < animation.samplers.size(); j++)
+        {
+            const AnimationSampler& sampler = animation.samplers[j];
+            animation.samplerViews[j].pTimes = sampler.times.empty() ? NULL : sampler.times.data();
+            animation.samplerViews[j].pValues = sampler.values.empty() ? NULL : sampler.values.data();
+        }
+        view.nSamplerCount = (unsigned int)animation.samplerViews.size();
+        view.pSamplers = animation.samplerViews.empty() ? NULL : animation.samplerViews.data();
+        view.startTime = 0.0f;
+        view.endTime = 0.0f;
+        for (size_t j = 0; j < animation.channels.size(); j++)
+        {
+            const std::vector<float>& times = animation.samplers[animation.channels[j].nSampler].times;
+            view.startTime = (j == 0) ? times.front() : (std::min)(view.startTime, times.front());
+            view.endTime = (j == 0) ? times.back() : (std::max)(view.endTime, times.back());
+        }
+    }
+}
+
+// アニメーション nAnimation が動かすノードの TRS をファイルの値に戻し、行列を計算し直す
+void CMDKglTF::MDKglTFData::ResetAnimatedNodes(int nAnimation)
+{
+    std::vector<int> changed;
+    for (const MDKglTFAnimationChannel& channel : animations[nAnimation].channels)
+    {
+        Node& node = nodes[channel.nNode];
+        if (node.bMatrix)
+        {
+            continue;
+        }
+        memcpy(node.view.translation, node.restTranslation, sizeof(node.restTranslation));
+        memcpy(node.view.rotation, node.restRotation, sizeof(node.restRotation));
+        memcpy(node.view.scale, node.restScale, sizeof(node.restScale));
+        MakeMatrixFromTRS(node.view.translation, node.view.rotation, node.view.scale, node.view.localMatrix);
+        changed.push_back(channel.nNode);
+    }
+    UpdateWorldMatrices(changed);
+}
+
+// localMatrix が変わったノード (changed) とその子孫のワールド行列を計算し直す。
+// MSFT_lod の LOD ノード (シーンの階層に入っていない) は、元のノードの親の下に置いたときの値にする (ComputeWorldMatrices と同じ)
+void CMDKglTF::MDKglTFData::UpdateWorldMatrices(const std::vector<int>& changed)
+{
+    if (changed.empty())
+    {
+        return;
+    }
+    std::vector<char> bChanged(nodes.size(), 0);
+    for (int n : changed)
+    {
+        bChanged[n] = 1;
+    }
+    std::vector<char> visited(nodes.size(), 0);
+    std::vector<int> stack;
+    float identity[16];
+    SetIdentity(identity);
+    for (int nRoot : changed)
+    {
+        // 祖先も変わったノードは、祖先からたどるときに計算する
+        bool bAncestorChanged = false;
+        for (int p = nodes[nRoot].view.nParent, nDepth = 0; p >= 0 && nDepth < (int)nodes.size(); p = nodes[p].view.nParent, nDepth++)
+        {
+            if (bChanged[p])
+            {
+                bAncestorChanged = true;
+                break;
+            }
+        }
+        if (bAncestorChanged || visited[nRoot])
+        {
+            continue;
+        }
+        MDKglTFNode& root = nodes[nRoot].view;
+        const float* pParent = (root.nParent >= 0) ? nodes[root.nParent].view.worldMatrix : identity;
+        MultiplyMatrix(pParent, root.localMatrix, root.worldMatrix);
+        stack.push_back(nRoot);
+        while (!stack.empty())
+        {
+            int nNode = stack.back();
+            stack.pop_back();
+            if (visited[nNode])
+            {
+                continue;   // 不正なファイルで循環していても止まるように
+            }
+            visited[nNode] = 1;
+            const Node& node = nodes[nNode];
+            for (int nChild : node.children)
+            {
+                MDKglTFNode& child = nodes[nChild].view;
+                MultiplyMatrix(node.view.worldMatrix, child.localMatrix, child.worldMatrix);
+                stack.push_back(nChild);
+            }
+            const float* pLodParent = (node.view.nParent >= 0) ? nodes[node.view.nParent].view.worldMatrix : identity;
+            for (int nLod : node.lods)
+            {
+                MDKglTFNode& lod = nodes[nLod].view;
+                if (lod.nParent < 0)
+                {
+                    MultiplyMatrix(pLodParent, lod.localMatrix, lod.worldMatrix);
+                    stack.push_back(nLod);
+                }
+            }
+        }
+    }
 }
 
 CMDKglTF* CMDKglTF::GetInstance()
@@ -704,45 +1594,8 @@ bool CMDKglTF::LoadglTFResource(const TCHAR* pszName)
 // pathFile は streamReader に渡すファイル名 (.gltf か .glb)
 bool CMDKglTF::LoadModel(std::unique_ptr<IStreamReader> streamReader, const fs::path& pathFile)
 {
-    fs::path pathFileExt = pathFile.extension();
-
     std::string manifest;
-
-    auto MakePathExt = [](const std::string& ext)
-    {
-        return "." + ext;
-    };
-
-    std::unique_ptr<GLTFResourceReader> resourceReader;
-
-    // If the file has a '.gltf' extension then create a GLTFResourceReader
-    if (pathFileExt == MakePathExt(GLTF_EXTENSION))
-    {
-        auto gltfStream = streamReader->GetInputStream(pathFile.u8string()); // Pass a UTF-8 encoded filename to GetInputString
-        auto gltfResourceReader = std::make_unique<GLTFResourceReader>(std::move(streamReader));
-
-        std::stringstream manifestStream;
-
-        // Read the contents of the glTF file into a string using a std::stringstream
-        manifestStream << gltfStream->rdbuf();
-        manifest = manifestStream.str();
-
-        resourceReader = std::move(gltfResourceReader);
-    }
-
-    // If the file has a '.glb' extension then create a GLBResourceReader. This class derives
-    // from GLTFResourceReader and adds support for reading manifests from a GLB container's
-    // JSON chunk and resource data from the binary chunk.
-    if (pathFileExt == MakePathExt(GLB_EXTENSION))
-    {
-        auto glbStream = streamReader->GetInputStream(pathFile.u8string()); // Pass a UTF-8 encoded filename to GetInputString
-        auto glbResourceReader = std::make_unique<GLBResourceReader>(std::move(streamReader), std::move(glbStream));
-
-        manifest = glbResourceReader->GetJson(); // Get the manifest from the JSON chunk
-
-        resourceReader = std::move(glbResourceReader);
-    }
-
+    std::unique_ptr<GLTFResourceReader> resourceReader = OpenResourceReader(std::move(streamReader), pathFile, manifest);
     if (!resourceReader)
     {
         return false;
@@ -758,427 +1611,21 @@ bool CMDKglTF::LoadModel(std::unique_ptr<IStreamReader> streamReader, const fs::
         return false;
     }
 
-    // 前のデータを捨てて、マテリアルとメッシュを読み出す
+    // 前のデータを捨てて、読み直す
     delete m_pData;
     m_pData = NULL;
     MDKglTFData* pData = new MDKglTFData();
 
     try
     {
-        pData->materials.resize(document.materials.Size());
-        for (size_t i = 0; i < document.materials.Size(); i++)
-        {
-            const Material& src = document.materials[i];
-            MDKglTFData::Material& dst = pData->materials[i];
-            MDKglTFMaterial& mat = dst.material;
-            dst.name = src.name;
-
-            mat.pszName = NULL;
-            mat.baseColorFactor[0] = src.metallicRoughness.baseColorFactor.r;
-            mat.baseColorFactor[1] = src.metallicRoughness.baseColorFactor.g;
-            mat.baseColorFactor[2] = src.metallicRoughness.baseColorFactor.b;
-            mat.baseColorFactor[3] = src.metallicRoughness.baseColorFactor.a;
-            mat.nBaseColorTexture = GetIndexFromId(document.textures, src.metallicRoughness.baseColorTexture.textureId);
-            mat.nBaseColorTexCoord = (int)src.metallicRoughness.baseColorTexture.texCoord;
-            mat.metallicFactor = src.metallicRoughness.metallicFactor;
-            mat.roughnessFactor = src.metallicRoughness.roughnessFactor;
-            mat.nMetallicRoughnessTexture = GetIndexFromId(document.textures, src.metallicRoughness.metallicRoughnessTexture.textureId);
-            mat.nMetallicRoughnessTexCoord = (int)src.metallicRoughness.metallicRoughnessTexture.texCoord;
-
-            mat.nNormalTexture = GetIndexFromId(document.textures, src.normalTexture.textureId);
-            mat.nNormalTexCoord = (int)src.normalTexture.texCoord;
-            mat.normalScale = src.normalTexture.scale;
-            mat.nOcclusionTexture = GetIndexFromId(document.textures, src.occlusionTexture.textureId);
-            mat.nOcclusionTexCoord = (int)src.occlusionTexture.texCoord;
-            mat.occlusionStrength = src.occlusionTexture.strength;
-            mat.nEmissiveTexture = GetIndexFromId(document.textures, src.emissiveTexture.textureId);
-            mat.nEmissiveTexCoord = (int)src.emissiveTexture.texCoord;
-            mat.emissiveFactor[0] = src.emissiveFactor.r;
-            mat.emissiveFactor[1] = src.emissiveFactor.g;
-            mat.emissiveFactor[2] = src.emissiveFactor.b;
-
-            mat.alphaMode = ConvertAlphaMode(src.alphaMode);
-            mat.alphaCutoff = src.alphaCutoff;
-            mat.bDoubleSided = src.doubleSided;
-        }
-
-        // POSITION, NORMAL, TEXCOORD_0 の accessor ID の組み合わせ -> vertexData のインデックス
-        std::map<std::tuple<std::string, std::string, std::string>, int> vertexDataMap;
-        // indices の accessor ID (なければ POSITION の accessor ID), モード -> indexData のインデックス
-        std::map<std::tuple<std::string, std::string, int>, int> indexDataMap;
-        // KHR_draco_mesh_compression の bufferView ID -> vertexData と indexData のインデックス
-        std::map<std::string, std::pair<int, int>> dracoDataMap;
-
-        pData->meshes.resize(document.meshes.Size());
-        for (size_t i = 0; i < document.meshes.Size(); i++)
-        {
-            const Mesh& src = document.meshes[i];
-            MDKglTFData::Mesh& dst = pData->meshes[i];
-            dst.name = src.name;
-            dst.primitives.resize(src.primitives.size());
-
-            for (size_t j = 0; j < src.primitives.size(); j++)
-            {
-                const MeshPrimitive& primitive = src.primitives[j];
-                MDKglTFData::Primitive& data = dst.primitives[j];
-                data.nMaterial = GetIndexFromId(document.materials, primitive.materialId);
-
-                // Draco で圧縮された primitive は、accessor ではなく拡張の bufferView から頂点とインデックスを一緒に取り出す
-                DracoPrimitive draco;
-                if (GetDracoPrimitive(document, primitive, draco))
-                {
-                    auto itDraco = dracoDataMap.find(draco.bufferViewId);
-                    if (itDraco != dracoDataMap.end())
-                    {
-                        data.nVertexData = itDraco->second.first;
-                        data.nIndexData = itDraco->second.second;
-                        continue;
-                    }
-
-                    MDKglTFData::VertexData vertex;
-                    std::vector<unsigned int> indices;
-                    DecodeDracoPrimitive(document, *resourceReader, draco, vertex.positions, vertex.normals, vertex.texCoords, indices);
-
-                    data.nVertexData = (int)pData->vertexData.size();
-                    pData->vertexData.push_back(std::move(vertex));
-
-                    // 面があれば三角形リスト (Draco は三角形と点群だけを扱う)
-                    data.nIndexData = -1;
-                    if (!indices.empty() && (primitive.mode == MESH_TRIANGLES || primitive.mode == MESH_TRIANGLE_STRIP || primitive.mode == MESH_TRIANGLE_FAN))
-                    {
-                        data.nIndexData = (int)pData->indexData.size();
-                        pData->indexData.push_back(std::move(indices));
-                    }
-                    dracoDataMap[draco.bufferViewId] = std::make_pair(data.nVertexData, data.nIndexData);
-                    continue;
-                }
-
-                std::string positionId = primitive.GetAttributeAccessorId(ACCESSOR_POSITION);
-                std::string normalId;
-                std::string texCoordId;
-                primitive.TryGetAttributeAccessorId(ACCESSOR_NORMAL, normalId);
-                primitive.TryGetAttributeAccessorId(ACCESSOR_TEXCOORD_0, texCoordId);
-
-                auto key = std::make_tuple(positionId, normalId, texCoordId);
-                auto it = vertexDataMap.find(key);
-                if (it != vertexDataMap.end())
-                {
-                    // 前の primitive と同じ頂点データ
-                    data.nVertexData = it->second;
-                }
-                else
-                {
-                    MDKglTFData::VertexData vertex;
-                    vertex.positions = MeshPrimitiveUtils::GetPositions(document, *resourceReader, document.accessors.Get(positionId));
-                    if (!normalId.empty())
-                    {
-                        vertex.normals = MeshPrimitiveUtils::GetNormals(document, *resourceReader, document.accessors.Get(normalId));
-                    }
-                    if (!texCoordId.empty())
-                    {
-                        vertex.texCoords = MeshPrimitiveUtils::GetTexCoords(document, *resourceReader, document.accessors.Get(texCoordId));
-                    }
-                    data.nVertexData = (int)pData->vertexData.size();
-                    pData->vertexData.push_back(std::move(vertex));
-                    vertexDataMap[key] = data.nVertexData;
-                }
-
-                data.nIndexData = -1;
-                if (primitive.mode == MESH_TRIANGLES || primitive.mode == MESH_TRIANGLE_STRIP || primitive.mode == MESH_TRIANGLE_FAN)
-                {
-                    // 同じ indices の accessor (インデックスがなければ同じ POSITION の accessor) とモードなら同じ三角形リストになる
-                    auto indexKey = std::make_tuple(primitive.indicesAccessorId, primitive.indicesAccessorId.empty() ? positionId : std::string(),
-                        (int)primitive.mode);
-                    auto itIndex = indexDataMap.find(indexKey);
-                    if (itIndex != indexDataMap.end())
-                    {
-                        data.nIndexData = itIndex->second;
-                    }
-                    else
-                    {
-                        // インデックスがない場合は 0, 1, 2, ... を作ってくれる
-                        std::vector<uint32_t> indices = MeshPrimitiveUtils::GetTriangulatedIndices32(document, *resourceReader, primitive);
-                        data.nIndexData = (int)pData->indexData.size();
-                        pData->indexData.emplace_back(indices.begin(), indices.end());
-                        indexDataMap[indexKey] = data.nIndexData;
-                    }
-                }
-            }
-        }
-
-        // 配列のサイズが決まってからポインタを取る
-        for (MDKglTFData::VertexData& vertex : pData->vertexData)
-        {
-            vertex.view.nVertexCount = (unsigned int)(vertex.positions.size() / 3);
-            vertex.view.pPositions = vertex.positions.empty() ? NULL : vertex.positions.data();
-            vertex.view.pNormals = vertex.normals.empty() ? NULL : vertex.normals.data();
-            vertex.view.pTexCoords = vertex.texCoords.empty() ? NULL : vertex.texCoords.data();
-        }
-        for (MDKglTFData::Mesh& mesh : pData->meshes)
-        {
-            mesh.views.resize(mesh.primitives.size());
-            for (size_t j = 0; j < mesh.primitives.size(); j++)
-            {
-                const MDKglTFData::Primitive& data = mesh.primitives[j];
-                const MDKglTFVertexData& vertex = pData->vertexData[data.nVertexData].view;
-                MDKglTFPrimitive& view = mesh.views[j];
-                view.nVertexData = data.nVertexData;
-                view.nVertexCount = vertex.nVertexCount;
-                view.pPositions = vertex.pPositions;
-                view.pNormals = vertex.pNormals;
-                view.pTexCoords = vertex.pTexCoords;
-                view.nIndexCount = 0;
-                view.pIndices = NULL;
-                view.nIndexData = -1;
-                if (data.nIndexData >= 0 && !pData->indexData[data.nIndexData].empty())
-                {
-                    const std::vector<unsigned int>& indices = pData->indexData[data.nIndexData];
-                    view.nIndexCount = (unsigned int)indices.size();
-                    view.pIndices = indices.data();
-                    view.nIndexData = data.nIndexData;
-                }
-                view.nMaterial = data.nMaterial;
-            }
-        }
-
-        // ノード
-        pData->nodes.resize(document.nodes.Size());
-        for (size_t i = 0; i < document.nodes.Size(); i++)
-        {
-            const Node& src = document.nodes[i];
-            MDKglTFData::Node& dst = pData->nodes[i];
-            MDKglTFNode& view = dst.view;
-            dst.name = src.name;
-
-            view.nParent = -1;
-            view.nMesh = GetIndexFromId(document.meshes, src.meshId);
-            view.translation[0] = src.translation.x;
-            view.translation[1] = src.translation.y;
-            view.translation[2] = src.translation.z;
-            view.rotation[0] = src.rotation.x;
-            view.rotation[1] = src.rotation.y;
-            view.rotation[2] = src.rotation.z;
-            view.rotation[3] = src.rotation.w;
-            view.scale[0] = src.scale.x;
-            view.scale[1] = src.scale.y;
-            view.scale[2] = src.scale.z;
-
-            // matrix と TRS はどちらか一方だけが指定される
-            if (src.GetTransformationType() == TRANSFORMATION_MATRIX)
-            {
-                memcpy(view.localMatrix, src.matrix.values.data(), sizeof(view.localMatrix));
-            }
-            else
-            {
-                MakeMatrixFromTRS(view.translation, view.rotation, view.scale, view.localMatrix);
-            }
-
-            for (const std::string& childId : src.children)
-            {
-                int nChild = GetIndexFromId(document.nodes, childId);
-                if (nChild >= 0)
-                {
-                    dst.children.push_back(nChild);
-                }
-            }
-
-            // MSFT_lod : ids は LOD 1, 2, ... のノード。範囲外と自分自身は使わない
-            std::vector<double> values;
-            auto itLod = src.extensions.find("MSFT_lod");
-            if (itLod != src.extensions.end() && ReadNumberArray(itLod->second, "ids", values))
-            {
-                for (double value : values)
-                {
-                    int nLod = (int)value;
-                    if (nLod >= 0 && nLod < (int)document.nodes.Size() && nLod != (int)i)
-                    {
-                        dst.lods.push_back(nLod);
-                    }
-                }
-            }
-            if (!src.extras.empty() && ReadNumberArray(src.extras, "MSFT_screencoverage", values))
-            {
-                for (double value : values)
-                {
-                    dst.screenCoverages.push_back((float)value);
-                }
-            }
-        }
-        for (size_t i = 0; i < pData->nodes.size(); i++)
-        {
-            MDKglTFData::Node& node = pData->nodes[i];
-            for (int nChild : node.children)
-            {
-                pData->nodes[nChild].view.nParent = (int)i;
-            }
-            node.view.pszName = node.name.c_str();
-            node.view.nChildCount = (unsigned int)node.children.size();
-            node.view.pChildren = node.children.empty() ? NULL : node.children.data();
-            node.view.nLodCount = (unsigned int)node.lods.size();
-            node.view.pLods = node.lods.empty() ? NULL : node.lods.data();
-            node.view.nScreenCoverageCount = (unsigned int)node.screenCoverages.size();
-            node.view.pScreenCoverages = node.screenCoverages.empty() ? NULL : node.screenCoverages.data();
-        }
-
-        // ルートノード : デフォルトのシーン、なければ最初のシーン、シーンがなければ親のないノード
-        const Scene* pScene = NULL;
-        if (document.HasDefaultScene())
-        {
-            pScene = &document.GetDefaultScene();
-        }
-        else if (document.scenes.Size() > 0)
-        {
-            pScene = &document.scenes[0];
-        }
-        if (pScene != NULL)
-        {
-            for (const std::string& nodeId : pScene->nodes)
-            {
-                int nNode = GetIndexFromId(document.nodes, nodeId);
-                if (nNode >= 0)
-                {
-                    pData->rootNodes.push_back(nNode);
-                }
-            }
-        }
-        else
-        {
-            for (size_t i = 0; i < pData->nodes.size(); i++)
-            {
-                if (pData->nodes[i].view.nParent < 0)
-                {
-                    pData->rootNodes.push_back((int)i);
-                }
-            }
-        }
-
-        // ワールド行列 : 親のないノードから順に 親のワールド行列 * ローカル行列
-        std::vector<bool> visited(pData->nodes.size(), false);
-        auto propagate = [pData, &visited](std::vector<int>& stack)
-        {
-            while (!stack.empty())
-            {
-                int nNode = stack.back();
-                stack.pop_back();
-                if (visited[nNode])
-                {
-                    continue;   // 不正なファイルで循環していても止まるように
-                }
-                visited[nNode] = true;
-                const MDKglTFData::Node& node = pData->nodes[nNode];
-                for (int nChild : node.children)
-                {
-                    MDKglTFNode& child = pData->nodes[nChild].view;
-                    MultiplyMatrix(node.view.worldMatrix, child.localMatrix, child.worldMatrix);
-                    stack.push_back(nChild);
-                }
-            }
-        };
-        std::vector<int> stack;
-        for (size_t i = 0; i < pData->nodes.size(); i++)
-        {
-            if (pData->nodes[i].view.nParent < 0)
-            {
-                memcpy(pData->nodes[i].view.worldMatrix, pData->nodes[i].view.localMatrix, sizeof(float) * 16);
-                stack.push_back((int)i);
-            }
-        }
-        propagate(stack);
-
-        // MSFT_lod : 親のない LOD ノードは、元のノードの親の下に置いたときのワールド行列にし、子孫も計算し直す
-        for (size_t i = 0; i < pData->nodes.size(); i++)
-        {
-            const MDKglTFData::Node& node = pData->nodes[i];
-            if (node.view.nParent < 0)
-            {
-                continue;   // 元のノードがルートなら、LOD ノードもルートのまま (ワールド行列 = ローカル行列)
-            }
-            const MDKglTFNode& parent = pData->nodes[node.view.nParent].view;
-            for (int nLod : node.lods)
-            {
-                MDKglTFNode& lod = pData->nodes[nLod].view;
-                if (lod.nParent >= 0)
-                {
-                    continue;
-                }
-                std::vector<int> subtree(1, nLod);
-                std::vector<int> work(1, nLod);
-                while (!work.empty())
-                {
-                    int n = work.back();
-                    work.pop_back();
-                    visited[n] = false;
-                    for (int nChild : pData->nodes[n].children)
-                    {
-                        if (visited[nChild])
-                        {
-                            work.push_back(nChild);
-                        }
-                    }
-                }
-                MultiplyMatrix(parent.worldMatrix, lod.localMatrix, lod.worldMatrix);
-                propagate(subtree);
-            }
-        }
-
-        for (size_t i = 0; i < pData->nodes.size(); i++)
-        {
-            if (!visited[i])
-            {
-                SetIdentity(pData->nodes[i].view.worldMatrix);
-            }
-        }
-
-        // テクスチャとサンプラー
-        pData->textures.resize(document.textures.Size());
-        for (size_t i = 0; i < document.textures.Size(); i++)
-        {
-            const Texture& src = document.textures[i];
-            MDKglTFTexture& dst = pData->textures[i];
-            dst.nImage = GetIndexFromId(document.images, src.imageId);
-            dst.nMagFilter = -1;
-            dst.nMinFilter = -1;
-            dst.nWrapS = -1;
-            dst.nWrapT = -1;
-            if (!src.samplerId.empty() && document.samplers.Has(src.samplerId))
-            {
-                const Sampler& sampler = document.samplers.Get(src.samplerId);
-                dst.nMagFilter = sampler.magFilter.HasValue() ? (int)sampler.magFilter.Get() : -1;
-                dst.nMinFilter = sampler.minFilter.HasValue() ? (int)sampler.minFilter.Get() : -1;
-                dst.nWrapS = (int)sampler.wrapS;
-                dst.nWrapT = (int)sampler.wrapT;
-            }
-        }
-
-        // 画像 (uri のファイル、data URI、bufferView)。読めない画像があっても、ほかのデータは使えるので続ける
-        pData->images.resize(document.images.Size());
-        for (size_t i = 0; i < document.images.Size(); i++)
-        {
-            const Image& src = document.images[i];
-            MDKglTFData::Image& dst = pData->images[i];
-            dst.name = src.name;
-            dst.uri = (src.uri.compare(0, 5, "data:") == 0) ? std::string() : src.uri;
-
-            DecodedImage decoded;
-            try
-            {
-                std::vector<uint8_t> data = resourceReader->ReadBinaryData(document, src);
-                DecodeImage(data, decoded);
-            } catch (const std::exception&) {
-                decoded = DecodedImage();
-            }
-            dst.pixels.swap(decoded.pixels);
-
-            MDKglTFImage& view = dst.view;
-            view.pszName = dst.name.c_str();
-            view.pszUri = dst.uri.c_str();
-            view.format = dst.pixels.empty() ? MDKGLTF_IMAGE_NONE : decoded.format;
-            view.nWidth = decoded.nWidth;
-            view.nHeight = decoded.nHeight;
-            view.nMipCount = dst.pixels.empty() ? 0 : decoded.nMipCount;
-            view.nDataSize = (unsigned int)dst.pixels.size();
-            view.pData = dst.pixels.empty() ? NULL : dst.pixels.data();
-        }
+        pData->ReadMaterials(document);
+        pData->ReadMeshes(document, *resourceReader);
+        pData->ReadNodes(document);
+        pData->ReadRootNodes(document);
+        pData->ComputeWorldMatrices();
+        pData->ReadAnimations(document, *resourceReader);  // ノードの後に読む
+        pData->ReadTextures(document);
+        pData->ReadImages(document, *resourceReader);
 
     } catch (const std::exception&) {
         delete pData;   // GLTFException のほか、uri のファイルが開けないとき (std::runtime_error) も
@@ -1302,5 +1749,76 @@ bool CMDKglTF::GetImage(int nIndex, MDKglTFImage* pImage) const
     }
 
     *pImage = m_pData->images[nIndex].view;
+    return true;
+}
+
+int CMDKglTF::GetAnimationCount() const
+{
+    return (m_pData != NULL) ? (int)m_pData->animations.size() : 0;
+}
+
+bool CMDKglTF::GetAnimation(int nIndex, MDKglTFAnimation* pAnimation) const
+{
+    if (pAnimation == NULL || nIndex < 0 || nIndex >= GetAnimationCount())
+    {
+        return false;
+    }
+
+    *pAnimation = m_pData->animations[nIndex].view;
+    return true;
+}
+
+bool CMDKglTF::ApplyAnimation(int nAnimation, float fTime)
+{
+    if (nAnimation < 0 || nAnimation >= GetAnimationCount())
+    {
+        return false;
+    }
+
+    // 別のアニメーションに切り替えたら、前のアニメーションが動かしたノードを元に戻す
+    if (m_pData->nAppliedAnimation >= 0 && m_pData->nAppliedAnimation != nAnimation)
+    {
+        m_pData->ResetAnimatedNodes(m_pData->nAppliedAnimation);
+    }
+    m_pData->nAppliedAnimation = nAnimation;
+
+    // channel ごとに、動かすノードの translation, rotation, scale のどれかに時刻 fTime の値を入れる
+    const MDKglTFData::Animation& animation = m_pData->animations[nAnimation];
+    std::vector<int> changed;
+    changed.reserve(animation.channels.size());
+    for (const MDKglTFAnimationChannel& channel : animation.channels)
+    {
+        MDKglTFData::Node& node = m_pData->nodes[channel.nNode];
+        if (node.bMatrix)
+        {
+            continue;   // glTF では matrix のノードはアニメーションの対象にできない
+        }
+        const MDKglTFAnimationSampler& sampler = animation.samplerViews[channel.nSampler];
+        switch (channel.path)
+        {
+        case MDKGLTF_PATH_TRANSLATION:
+            SampleAnimation(sampler, fTime, false, node.view.translation);
+            break;
+        case MDKGLTF_PATH_ROTATION:
+            SampleAnimation(sampler, fTime, true, node.view.rotation);
+            break;
+        case MDKGLTF_PATH_SCALE:
+            SampleAnimation(sampler, fTime, false, node.view.scale);
+            break;
+        default:
+            continue;   // weights (モーフ) は未対応
+        }
+        changed.push_back(channel.nNode);
+    }
+
+    // 1 つのノードに複数の channel があるので、全部入れてから行列を作る
+    std::sort(changed.begin(), changed.end());
+    changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+    for (int nNode : changed)
+    {
+        MDKglTFNode& view = m_pData->nodes[nNode].view;
+        MakeMatrixFromTRS(view.translation, view.rotation, view.scale, view.localMatrix);
+    }
+    m_pData->UpdateWorldMatrices(changed);
     return true;
 }

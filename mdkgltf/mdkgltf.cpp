@@ -262,7 +262,8 @@ struct CMDKglTF::MDKglTFData
         std::vector<int> children;
         std::vector<int> lods;                  // MSFT_lod の ids (LOD 1, 2, ...)
         std::vector<float> screenCoverages;     // extras の MSFT_screencoverage
-        bool bMatrix;                           // matrix で書かれている (アニメーションでは動かさない)
+        bool bMatrix;                           // matrix で書かれていて、localMatrix はファイルの行列のまま
+                                                // (アニメーションで動かすノードは、読み込み時に TRS に分解して false にする)
         float restTranslation[3];               // ファイルの TRS (アニメーションを止めたときに戻す値)
         float restRotation[4];
         float restScale[3];
@@ -721,6 +722,73 @@ namespace
         m[13] = t[1];
         m[14] = t[2];
         m[15] = 1.0f;
+    }
+
+    // 列優先の行列を translation, rotation (クォータニオン xyzw), scale に分解する。
+    // 鏡映 (行列式が負) は x の scale を負にして表す。せん断は表せないので無くなる
+    void DecomposeMatrix(const float m[16], float t[3], float q[4], float s[3])
+    {
+        t[0] = m[12];
+        t[1] = m[13];
+        t[2] = m[14];
+
+        // scale は各列の長さ
+        float r[9];
+        for (int col = 0; col < 3; col++)
+        {
+            const float* c = m + col * 4;
+            s[col] = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+        }
+        float det = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
+        if (det < 0.0f)
+        {
+            s[0] = -s[0];
+        }
+        for (int col = 0; col < 3; col++)
+        {
+            for (int row = 0; row < 3; row++)
+            {
+                r[col * 3 + row] = (s[col] != 0.0f) ? m[col * 4 + row] / s[col] : ((row == col) ? 1.0f : 0.0f);
+            }
+        }
+
+        // 回転行列からクォータニオン。r[列 * 3 + 行] なので R(行, 列) = r[列 * 3 + 行]。
+        // 対角成分の大きいものを使って、0 に近い値での割り算を避ける
+        auto R = [&r](int row, int col) { return r[col * 3 + row]; };
+        float trace = R(0, 0) + R(1, 1) + R(2, 2);
+        if (trace > 0.0f)
+        {
+            float k = sqrtf(trace + 1.0f) * 2.0f;	// 4w
+            q[3] = 0.25f * k;
+            q[0] = (R(2, 1) - R(1, 2)) / k;
+            q[1] = (R(0, 2) - R(2, 0)) / k;
+            q[2] = (R(1, 0) - R(0, 1)) / k;
+        }
+        else if (R(0, 0) > R(1, 1) && R(0, 0) > R(2, 2))
+        {
+            float k = sqrtf(1.0f + R(0, 0) - R(1, 1) - R(2, 2)) * 2.0f;	// 4x
+            q[3] = (R(2, 1) - R(1, 2)) / k;
+            q[0] = 0.25f * k;
+            q[1] = (R(0, 1) + R(1, 0)) / k;
+            q[2] = (R(0, 2) + R(2, 0)) / k;
+        }
+        else if (R(1, 1) > R(2, 2))
+        {
+            float k = sqrtf(1.0f + R(1, 1) - R(0, 0) - R(2, 2)) * 2.0f;	// 4y
+            q[3] = (R(0, 2) - R(2, 0)) / k;
+            q[0] = (R(0, 1) + R(1, 0)) / k;
+            q[1] = 0.25f * k;
+            q[2] = (R(1, 2) + R(2, 1)) / k;
+        }
+        else
+        {
+            float k = sqrtf(1.0f + R(2, 2) - R(0, 0) - R(1, 1)) * 2.0f;	// 4z
+            q[3] = (R(1, 0) - R(0, 1)) / k;
+            q[0] = (R(0, 2) + R(2, 0)) / k;
+            q[1] = (R(1, 2) + R(2, 1)) / k;
+            q[2] = 0.25f * k;
+        }
+        NormalizeQuaternion(q);
     }
 
     // 画像を読んだ結果
@@ -1406,6 +1474,17 @@ void CMDKglTF::MDKglTFData::ReadAnimations(const Document& document, const GLTFR
             {
                 continue;
             }
+            // glTF では matrix のノードはアニメーションの対象にできないが、そういうファイルもあるので、
+            // 行列を TRS に分解して TRS のノードとして動かす (channel が動かさない成分は分解した値のまま)
+            Node& node = nodes[view.nNode];
+            if (node.bMatrix && view.path != MDKGLTF_PATH_WEIGHTS)
+            {
+                DecomposeMatrix(node.view.localMatrix, node.view.translation, node.view.rotation, node.view.scale);
+                memcpy(node.restTranslation, node.view.translation, sizeof(node.restTranslation));
+                memcpy(node.restRotation, node.view.rotation, sizeof(node.restRotation));
+                memcpy(node.restScale, node.view.scale, sizeof(node.restScale));
+                node.bMatrix = false;   // localMatrix はアニメーションを適用するまでファイルの行列のまま
+            }
             dst.channels.push_back(view);
         }
     }
@@ -1791,7 +1870,7 @@ bool CMDKglTF::ApplyAnimation(int nAnimation, float fTime)
         MDKglTFData::Node& node = m_pData->nodes[channel.nNode];
         if (node.bMatrix)
         {
-            continue;   // glTF では matrix のノードはアニメーションの対象にできない
+            continue;   // (ReadAnimations で TRS に分解するので、ここには来ない)
         }
         const MDKglTFAnimationSampler& sampler = animation.samplerViews[channel.nSampler];
         switch (channel.path)

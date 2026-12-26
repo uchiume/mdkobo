@@ -140,7 +140,8 @@ struct MDKglTFNode
 	const int* pChildren;				// 子ノードのインデックス (なければ NULL)
 	int nMesh;							// メッシュのインデックス (なければ -1)
 
-	// ファイルに TRS で書かれているときの値 (matrix で書かれているときは単位の値)
+	// ファイルに TRS で書かれているときの値 (matrix で書かれているときは単位の値。
+	// ただし、アニメーションで動かす matrix のノードは、行列を分解した値)
 	float translation[3];
 	float rotation[4];					// クォータニオン xyzw
 	float scale[3];
@@ -236,7 +237,7 @@ public:
 	// そのノードと子孫 (MSFT_lod の LOD ノードも) の localMatrix と worldMatrix を計算し直す。
 	// 最初のキーフレームより前は最初の値、最後より後は最後の値になる (繰り返しは呼び出し側で時刻を決める)。
 	// 前に別のアニメーションを適用していたら、そのアニメーションが動かしたノードをファイルの値に戻してから適用する。
-	// matrix で書かれたノードと weights (モーフ) は動かさない
+	// matrix で書かれたノードも、読み込み時に行列を TRS に分解してあるので動かす。weights (モーフ) は動かさない
 	bool ApplyAnimation(int nAnimation, float fTime);
 
 private:

@@ -311,11 +311,6 @@ CMDKScene::CMDKScene()
 	, m_nPyramidHeight(0)
 	, m_nPyramidLevels(0)
 {
-	for (MDKModel& model : m_models)
-	{
-		model.bLoaded = false;
-		model.bVisible = true;
-	}
 	for (int i = 0; i < MDK_PASS_COUNT; i++)
 	{
 		m_indirectBuffers[i] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
@@ -331,12 +326,6 @@ CMDKScene::CMDKScene()
 
 CMDKScene::~CMDKScene()
 {
-}
-
-// Init の前に呼ぶ。ファイルは Init で読む (CMDKglTF は 1 つしか読んでおけないので、リソースの立方体の後に読む)
-void CMDKScene::SetglTFFile(const TCHAR* pszName)
-{
-	m_glTFFile = (pszName != NULL) ? pszName : _T("");
 }
 
 bool CMDKScene::Init(const MDKVulkanContext& context)
@@ -414,18 +403,23 @@ bool CMDKScene::Init(const MDKVulkanContext& context)
 	}
 
 	// リソースの立方体 (mdkgltf.dll のリソースの Cube.gltf) と、指定された glTF ファイルを順に読む。
-	// CMDKglTF は最後に読んだ 1 つだけを持っているので、読むたびに描画単位とテクスチャを作る。
-	// どちらかが読めなくても、もう一方だけで続ける
-	CMDKglTF* pglTF = CMDKglTF::GetInstance();
-	if (!pglTF->LoadglTFResource(_T("Cube.gltf")) || !LoadglTFModel(&m_models[MDK_MODEL_RESOURCE]))
+	// CMDKglTF は読んだモデルをすべて持っておき、アニメーションの再生のときにモデルを選んで使う。
+	// 読めないモデルがあっても、ほかのモデルだけで続ける
+	CMDKglTF::GetInstance()->Clear();
+	const size_t nFileCount = (std::min)(m_glTFFiles.size(), (size_t)MDK_MAX_MODELS - MDK_MODEL_GLTF);
+	m_models.clear();
+	m_models.resize(MDK_MODEL_GLTF + nFileCount);
+	for (MDKModel& model : m_models)
 	{
-		m_models[MDK_MODEL_RESOURCE].items.clear();
-		m_models[MDK_MODEL_RESOURCE].bLoaded = false;
+		model.bLoaded = false;
+		model.bVisible = true;
+		model.nglTFModel = -1;
+		model.nAnimationCount = 0;
 	}
-	if (!m_glTFFile.empty() && (!pglTF->LoadglTF(m_glTFFile.c_str()) || !LoadglTFModel(&m_models[MDK_MODEL_GLTF])))
+	LoadModel(MDK_MODEL_RESOURCE, _T("Cube.gltf"), true);
+	for (size_t i = 0; i < nFileCount; i++)
 	{
-		m_models[MDK_MODEL_GLTF].items.clear();
-		m_models[MDK_MODEL_GLTF].bLoaded = false;
+		LoadModel(MDK_MODEL_GLTF + (int)i, m_glTFFiles[i].c_str(), false);
 	}
 
 	// 全モデルの頂点・インデックス・物体データを GPU に置く
@@ -472,14 +466,14 @@ void CMDKScene::SetViewProjection(const glm::mat4 Views[MAX_VIEWS], const glm::m
 	}
 }
 
-bool CMDKScene::IsModelLoaded(MDKModelType type) const
+bool CMDKScene::IsModelLoaded(int nModel) const
 {
-	return type >= 0 && type < MDK_MODEL_COUNT && m_models[type].bLoaded;
+	return nModel >= 0 && nModel < (int)m_models.size() && m_models[nModel].bLoaded;
 }
 
-bool CMDKScene::IsModelVisible(MDKModelType type) const
+bool CMDKScene::IsModelVisible(int nModel) const
 {
-	return IsModelLoaded(type) && m_models[type].bVisible;
+	return IsModelLoaded(nModel) && m_models[nModel].bVisible;
 }
 
 // 表示中のモデル全体の範囲 (ワールド座標の AABB)。表示中のモデルがなければ false
@@ -487,9 +481,9 @@ bool CMDKScene::GetVisibleBounds(glm::vec3* pMin, glm::vec3* pMax) const
 {
 	glm::vec3 vMin(FLT_MAX);
 	glm::vec3 vMax(-FLT_MAX);
-	for (int i = 0; i < MDK_MODEL_COUNT; i++)
+	for (int i = 0; i < (int)m_models.size(); i++)
 	{
-		if (IsModelVisible((MDKModelType)i))
+		if (IsModelVisible(i))
 		{
 			vMin = glm::min(vMin, m_models[i].vMin);
 			vMax = glm::max(vMax, m_models[i].vMax);
@@ -505,13 +499,13 @@ bool CMDKScene::GetVisibleBounds(glm::vec3* pMin, glm::vec3* pMax) const
 }
 
 // カリングの compute シェーダーに表示中のモデルを渡すだけなので、フレームの間ならいつ呼んでもよい
-void CMDKScene::SetModelVisible(MDKModelType type, bool bVisible)
+void CMDKScene::SetModelVisible(int nModel, bool bVisible)
 {
-	if (type < 0 || type >= MDK_MODEL_COUNT)
+	if (nModel < 0 || nModel >= (int)m_models.size())
 	{
 		return;
 	}
-	m_models[type].bVisible = bVisible;
+	m_models[nModel].bVisible = bVisible;
 }
 
 bool CMDKScene::IsOcclusionCullingSupported() const
@@ -881,11 +875,41 @@ void CMDKScene::DestroyBuffer(MDKBuffer* pBuffer)
 	pBuffer->memory = VK_NULL_HANDLE;
 }
 
-// CMDKglTF に読んだ glTF から、描画単位と頂点・インデックスとテクスチャを作る。
-// glTF の頂点データ (GetVertexData) は共通の頂点バッファに 1 回だけ入れ、それを使う primitive は vertexOffset で参照する
-bool CMDKScene::LoadglTFModel(MDKModel* pModel)
+// glTF ファイル (bResource なら mdkgltf.dll のリソース) を CMDKglTF に読み、モデル nModel にする。
+// 読めなければ、そのモデルが追加したスキンのデータを取り除いて false を返す (モデルは bLoaded = false のまま)
+bool CMDKScene::LoadModel(int nModel, const TCHAR* pszFile, bool bResource)
 {
 	CMDKglTF* pglTF = CMDKglTF::GetInstance();
+	MDKModel& model = m_models[nModel];
+	const size_t nShapes = m_skinShapes.size();
+	const size_t nSource = m_skinSource.size();
+	const size_t nJoints = m_jointMatrices.size();
+
+	if ((bResource ? pglTF->LoadglTFResource(pszFile) : pglTF->LoadglTF(pszFile)))
+	{
+		model.nglTFModel = pglTF->GetSelectedModel();
+		if (LoadglTFModel(nModel))
+		{
+			return true;
+		}
+	}
+	model.items.clear();
+	model.bLoaded = false;
+	model.nglTFModel = -1;
+	model.skinJointFirst.clear();
+	m_skinShapes.resize(nShapes);
+	m_skinSource.resize(nSource);
+	m_jointMatrices.resize(nJoints);
+	m_jointWorlds.resize(nJoints);
+	return false;
+}
+
+// CMDKglTF で選んでいる glTF (モデル nModel) から、描画単位と頂点・インデックスとテクスチャを作る。
+// glTF の頂点データ (GetVertexData) は共通の頂点バッファに 1 回だけ入れ、それを使う primitive は vertexOffset で参照する
+bool CMDKScene::LoadglTFModel(int nModel)
+{
+	CMDKglTF* pglTF = CMDKglTF::GetInstance();
+	MDKModel* pModel = &m_models[nModel];
 
 	// 頂点データを 位置(3), 法線(3), UV(2) の並びにする (ない要素は 0)
 	int nVertexDataCount = pglTF->GetVertexDataCount();
@@ -1007,23 +1031,21 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 		return nResult;
 	};
 
-	// スキン : 使える skin ごとに joint 行列の位置を決め、読み込んだときのポーズの joint 行列を求めておく。
+	// スキン : 使える skin ごとに joint 行列の位置 (全モデルの joint 行列の続き) を決め、読み込んだときのポーズの joint 行列を求めておく。
 	// スキン付きの形状は、ノードをたどってスキン付きの primitive が見つかったときに作る
-	// (CMDKglTF は最後に読んだ 1 つだけを持っているので、スキンは最後に読んだモデルのもの)
-	m_skinShapes.clear();
-	m_skinJointFirst.clear();
-	m_skinSource.clear();
-	uint32_t nJointTotal = 0;
+	std::vector<uint32_t>& skinJointFirst = pModel->skinJointFirst;
+	skinJointFirst.clear();
+	uint32_t nJointTotal = (uint32_t)m_jointMatrices.size();
 	for (int s = 0; s < pglTF->GetSkinCount(); s++)
 	{
 		MDKglTFSkin skin;
 		bool bValid = pglTF->GetSkin(s, &skin) && skin.nJointCount > 0;
-		m_skinJointFirst.push_back(bValid ? nJointTotal : UINT32_MAX);
+		skinJointFirst.push_back(bValid ? nJointTotal : UINT32_MAX);
 		nJointTotal += bValid ? skin.nJointCount : 0;
 	}
-	m_jointMatrices.assign(nJointTotal, glm::mat4(1.0f));
-	m_jointWorlds.assign(nJointTotal, glm::mat4(1.0f));
-	UpdateSkinMatrices();
+	m_jointMatrices.resize(nJointTotal, glm::mat4(1.0f));
+	m_jointWorlds.resize(nJointTotal, glm::mat4(1.0f));
+	UpdateSkinMatrices(nModel);
 	std::map<std::pair<int, int>, int> skinShapeIndex;		// (頂点データ, skin) -> m_skinShapes のインデックス (使えなければ -1)
 
 	// アニメーションで動く可能性のあるノード : どれかのアニメーションが動かすノードと、その子孫 (MSFT_lod の LOD ノードも)
@@ -1160,7 +1182,7 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 			// スキン付きの primitive は、skin.comp が動かした頂点 (glTF のモデル座標) を描く。
 			// glTF の決まりどおり、メッシュのノードの変換は使わない (joint の変換だけで位置が決まる)
 			int nSkinShape = -1;
-			if (node.nSkin >= 0 && node.nSkin < (int)m_skinJointFirst.size() && m_skinJointFirst[node.nSkin] != UINT32_MAX
+			if (node.nSkin >= 0 && node.nSkin < (int)skinJointFirst.size() && skinJointFirst[node.nSkin] != UINT32_MAX
 				&& primitive.pJoints != NULL && primitive.pWeights != NULL)
 			{
 				std::pair<int, int> key(primitive.nVertexData, node.nSkin);
@@ -1171,7 +1193,7 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 				}
 				else
 				{
-					nSkinShape = AddSkinShape(vertexData[primitive.nVertexData], primitive.nVertexData, node.nSkin, vertexOffset[primitive.nVertexData]);
+					nSkinShape = AddSkinShape(nModel, vertexData[primitive.nVertexData], primitive.nVertexData, node.nSkin, vertexOffset[primitive.nVertexData]);
 					skinShapeIndex[key] = nSkinShape;
 				}
 			}
@@ -1275,10 +1297,10 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 	return true;
 }
 
-// 頂点データ nVertexData を skin nSkin で動かす形状を m_skinShapes に追加する。
+// モデル nModel (CMDKglTF で選んでいるモデル) の頂点データ nVertexData を skin nSkin で動かす形状を m_skinShapes に追加する。
 // skin.comp が読む元の頂点を m_skinSource に追加し、joint ごとの範囲を求める。
 // ウェイトのある joint の番号が skin の joint の数を超える頂点があれば、スキンを使わない (-1 を返す)
-int CMDKScene::AddSkinShape(const MDKglTFVertexData& vertex, int nVertexData, int nSkin, int32_t nBaseVertexOffset)
+int CMDKScene::AddSkinShape(int nModel, const MDKglTFVertexData& vertex, int nVertexData, int nSkin, int32_t nBaseVertexOffset)
 {
 	MDKglTFSkin skin;
 	if (vertex.pJoints == NULL || vertex.pWeights == NULL || !CMDKglTF::GetInstance()->GetSkin(nSkin, &skin) || skin.nJointCount == 0)
@@ -1294,6 +1316,7 @@ int CMDKScene::AddSkinShape(const MDKglTFVertexData& vertex, int nVertexData, in
 	}
 
 	MDKSkinShape shape;
+	shape.nModel = nModel;
 	shape.nVertexData = nVertexData;
 	shape.nSkin = nSkin;
 	shape.nBaseVertexOffset = nBaseVertexOffset;
@@ -1346,13 +1369,14 @@ int CMDKScene::AddSkinShape(const MDKglTFVertexData& vertex, int nVertexData, in
 	return (int)m_skinShapes.size() - 1;
 }
 
-// CMDKglTF のノードの今のワールド行列から、全 skin の joint 行列を求める
-void CMDKScene::UpdateSkinMatrices()
+// モデル nModel (CMDKglTF で選んでいるモデル) のノードの今のワールド行列から、そのモデルの全 skin の joint 行列を求める
+void CMDKScene::UpdateSkinMatrices(int nModel)
 {
 	CMDKglTF* pglTF = CMDKglTF::GetInstance();
-	for (int s = 0; s < (int)m_skinJointFirst.size(); s++)
+	const std::vector<uint32_t>& skinJointFirst = m_models[nModel].skinJointFirst;
+	for (int s = 0; s < (int)skinJointFirst.size(); s++)
 	{
-		const uint32_t nFirst = m_skinJointFirst[s];
+		const uint32_t nFirst = skinJointFirst[s];
 		MDKglTFSkin skin;
 		if (nFirst == UINT32_MAX || !pglTF->GetSkin(s, &skin))
 		{
@@ -1376,7 +1400,7 @@ void CMDKScene::UpdateSkinMatrices()
 // 頂点は joint 行列で動かした位置の重み付きの平均なので、joint ごとの範囲を動かした範囲を合わせたものの中に入る
 void CMDKScene::UpdateSkinBounds(MDKSkinShape& shape) const
 {
-	const uint32_t nFirst = m_skinJointFirst[shape.nSkin];
+	const uint32_t nFirst = m_models[shape.nModel].skinJointFirst[shape.nSkin];
 	const size_t nJoints = shape.jointMin.size() - 1;
 	glm::vec3 wMin(FLT_MAX), wMax(-FLT_MAX);
 	for (size_t j = 0; j <= nJoints; j++)
@@ -1416,15 +1440,6 @@ bool CMDKScene::BuildGPUScene()
 		std::vector<GPUObject> objects;
 		std::vector<const MDKDrawItem*> items;	// objects と同じ並びの、元の描画単位
 	};
-	// スキン : スキン付きの形状は最後に読んだ glTF ファイルのもの。読めていなければ使わない
-	if (!m_models[MDK_MODEL_GLTF].bLoaded)
-	{
-		m_skinShapes.clear();
-		m_skinJointFirst.clear();
-		m_jointMatrices.clear();
-		m_jointWorlds.clear();
-		m_skinSource.clear();
-	}
 	// スキン用の部分 (skin.comp が書く頂点) を頂点バッファの最後に置き、元の頂点をコピーしておく (UV は書き換えない)。
 	// skin.comp は storage buffer として書くので、開始位置を 8 頂点 (256 バイト。minStorageBufferOffsetAlignment の最大値) にそろえる
 	m_nSkinDestVertex = 0;
@@ -1440,11 +1455,14 @@ bool CMDKScene::BuildGPUScene()
 			memcpy(&m_vertexData[(nStart + shape.nDestFirst) * VERTEX_FLOATS], &m_vertexData[(size_t)shape.nBaseVertexOffset * VERTEX_FLOATS],
 				sizeof(float) * VERTEX_FLOATS * shape.nVertexCount);
 		}
-		for (MDKDrawItem& item : m_models[MDK_MODEL_GLTF].items)
+		for (MDKModel& model : m_models)
 		{
-			if (item.nSkinShape >= 0)
+			for (MDKDrawItem& item : model.items)
 			{
-				item.nVertexOffset = (int32_t)(m_nSkinDestVertex + m_skinShapes[item.nSkinShape].nDestFirst);
+				if (item.nSkinShape >= 0)
+				{
+					item.nVertexOffset = (int32_t)(m_nSkinDestVertex + m_skinShapes[item.nSkinShape].nDestFirst);
+				}
 			}
 		}
 	}
@@ -1452,7 +1470,7 @@ bool CMDKScene::BuildGPUScene()
 	typedef std::tuple<uint32_t, int32_t, uint32_t, uint32_t> GroupKey;
 	std::map<GroupKey, uint32_t> groupIndex;
 	std::vector<DrawGroup> groups;
-	for (int nType = 0; nType < MDK_MODEL_COUNT; nType++)
+	for (int nType = 0; nType < (int)m_models.size(); nType++)
 	{
 		const MDKModel& model = m_models[nType];
 		if (!model.bLoaded)
@@ -1520,7 +1538,7 @@ bool CMDKScene::BuildGPUScene()
 					m_transparentAnimated.resize(groups.size(), -1);
 					m_transparentAnimated[g] = (int)m_animatedObjects.size();
 				}
-				m_animatedObjects.push_back({ (uint32_t)objects.size(), item.nAnimatedNode, item.vLocalMin, item.vLocalMax, group.bTransparent, item.nSkinShape });
+				m_animatedObjects.push_back({ (uint32_t)objects.size(), (int)object.Draw.z, item.nAnimatedNode, item.vLocalMin, item.vLocalMax, group.bTransparent, item.nSkinShape });
 				m_animatedTransforms.push_back({ object.M, object.BaseColor, object.Sphere });
 			}
 			objects.push_back(object);
@@ -1584,7 +1602,24 @@ bool CMDKScene::BuildGPUScene()
 			m_pAnimationStaging = NULL;
 			return false;
 		}
-		m_nAnimationCount = CMDKglTF::GetInstance()->GetAnimationCount();	// CMDKglTF は最後に読んだ glTF ファイルを持っている
+	}
+	// モデルごとのアニメーションの数 (動く物体のないモデルは 0)
+	CMDKglTF* pglTF = CMDKglTF::GetInstance();
+	for (MDKModel& model : m_models)
+	{
+		model.nAnimationCount = 0;
+	}
+	for (const MDKAnimatedObject& object : m_animatedObjects)
+	{
+		MDKModel& model = m_models[object.nModel];
+		if (model.nAnimationCount == 0 && pglTF->SelectModel(model.nglTFModel))
+		{
+			model.nAnimationCount = pglTF->GetAnimationCount();
+		}
+	}
+	for (const MDKModel& model : m_models)
+	{
+		m_nAnimationCount = (std::max)(m_nAnimationCount, model.nAnimationCount);
 	}
 
 	// 間接描画コマンドは毎フレーム、カリングの前にコピー元からコピーし、カリングの compute シェーダーが instanceCount を数える
@@ -1795,7 +1830,7 @@ void CMDKScene::Skin(VkCommandBuffer commandBuffer)
 	vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_skinPipelineLayout, 0, 1, &m_skinSet, 0, NULL);
 	for (const MDKSkinShape& shape : m_skinShapes)
 	{
-		SkinParams params = { shape.nSourceFirst, shape.nDestFirst, shape.nVertexCount, m_skinJointFirst[shape.nSkin] };
+		SkinParams params = { shape.nSourceFirst, shape.nDestFirst, shape.nVertexCount, m_models[shape.nModel].skinJointFirst[shape.nSkin] };
 		vkCmdPushConstants(commandBuffer, m_skinPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
 		vkCmdDispatch(commandBuffer, (shape.nVertexCount + SKIN_GROUP_SIZE - 1) / SKIN_GROUP_SIZE, 1, 1);
 	}
@@ -2600,7 +2635,7 @@ int CMDKScene::GetAnimationCount() const
 	return m_nAnimationCount;
 }
 
-// CMDKglTF でノードの行列を計算し直し、動く物体の M と境界球 (と半透明の物体の並べ替えの位置) を更新する。
+// モデルごとに CMDKglTF でノードの行列を計算し直し、動く物体の M と境界球 (と半透明の物体の並べ替えの位置) を更新する。
 // GPU が使っているデータには触らないので、いつ呼んでもよい (GPU には次の BeginFrame で送る)
 bool CMDKScene::UpdateAnimation(int nAnimation, double dTime)
 {
@@ -2609,44 +2644,71 @@ bool CMDKScene::UpdateAnimation(int nAnimation, double dTime)
 		return false;
 	}
 	CMDKglTF* pglTF = CMDKglTF::GetInstance();
-	MDKglTFAnimation animation;
-	if (!pglTF->GetAnimation(nAnimation, &animation))
-	{
-		return false;
-	}
 
-	// 最初のキーフレームから最後のキーフレームまでを繰り返す
-	double dDuration = (double)animation.endTime - (double)animation.startTime;
-	float fTime = animation.startTime;
-	if (dDuration > 0.0 && dTime > 0.0)
+	// nAnimation 番のアニメーションがあるモデルを、それぞれのアニメーションの時刻の姿勢にする
+	std::vector<bool> applied(m_models.size(), false);
+	bool bApplied = false;
+	for (int nModel = 0; nModel < (int)m_models.size(); nModel++)
 	{
-		fTime = (float)(animation.startTime + fmod(dTime, dDuration));
-	}
-	if (!pglTF->ApplyAnimation(nAnimation, fTime))
-	{
-		return false;
-	}
-
-	// スキン : joint 行列と、スキン付きの形状の境界球。頂点は次の BeginFrame で skin.comp が動かす
-	if (!m_skinShapes.empty())
-	{
-		UpdateSkinMatrices();
-		for (MDKSkinShape& shape : m_skinShapes)
+		MDKModel& model = m_models[nModel];
+		MDKglTFAnimation animation;
+		if (nAnimation >= model.nAnimationCount || !pglTF->SelectModel(model.nglTFModel) || !pglTF->GetAnimation(nAnimation, &animation))
 		{
-			UpdateSkinBounds(shape);
+			continue;
 		}
-		m_bSkinChanged = true;
+
+		// 最初のキーフレームから最後のキーフレームまでを繰り返す
+		double dDuration = (double)animation.endTime - (double)animation.startTime;
+		float fTime = animation.startTime;
+		if (dDuration > 0.0 && dTime > 0.0)
+		{
+			fTime = (float)(animation.startTime + fmod(dTime, dDuration));
+		}
+		if (!pglTF->ApplyAnimation(nAnimation, fTime))
+		{
+			continue;
+		}
+
+		// スキン : joint 行列と、スキン付きの形状の境界球。頂点は次の BeginFrame で skin.comp が動かす
+		if (!model.skinJointFirst.empty())
+		{
+			UpdateSkinMatrices(nModel);
+			for (MDKSkinShape& shape : m_skinShapes)
+			{
+				if (shape.nModel == nModel)
+				{
+					UpdateSkinBounds(shape);
+					m_bSkinChanged = true;
+				}
+			}
+		}
+		applied[nModel] = true;
+		bApplied = true;
+	}
+	if (!bApplied)
+	{
+		return false;
 	}
 
+	int nSelected = -1;		// CMDKglTF で選んでいるモデル (選び直す回数を減らす)
 	for (size_t i = 0; i < m_animatedObjects.size(); i++)
 	{
 		const MDKAnimatedObject& object = m_animatedObjects[i];
+		if (!applied[object.nModel])
+		{
+			continue;
+		}
 		if (object.nSkinShape >= 0)
 		{
 			// スキン付きの物体の M はシーンの配置のまま
 			m_animatedTransforms[i].M = m_World;
 			m_animatedTransforms[i].Sphere = m_skinShapes[object.nSkinShape].Sphere;
 			continue;
+		}
+		if (nSelected != object.nModel)
+		{
+			pglTF->SelectModel(m_models[object.nModel].nglTFModel);
+			nSelected = object.nModel;
 		}
 		MDKglTFNode node;
 		if (!pglTF->GetNode(object.nNode, &node))
@@ -2691,7 +2753,7 @@ void CMDKScene::Cull(VkCommandBuffer commandBuffer, MDKRenderPass pass)
 	params.objectCount = m_nObjectCount;
 	params.pass = (uint32_t)pass;
 	params.modelMask = 0;
-	for (int nType = 0; nType < MDK_MODEL_COUNT; nType++)
+	for (int nType = 0; nType < (int)m_models.size(); nType++)
 	{
 		if (m_models[nType].bLoaded && m_models[nType].bVisible)
 		{
@@ -2906,7 +2968,6 @@ void CMDKScene::Term()
 	m_skinPool = VK_NULL_HANDLE;
 	m_skinSet = VK_NULL_HANDLE;
 	m_skinShapes.clear();
-	m_skinJointFirst.clear();
 	m_jointMatrices.clear();
 	m_jointWorlds.clear();
 	m_skinSource.clear();
@@ -2918,11 +2979,8 @@ void CMDKScene::Term()
 	m_nObjectCount = 0;
 	m_nDrawCount = 0;
 	m_nHostBufferBytes = 0;
-	for (MDKModel& model : m_models)
-	{
-		model.items.clear();
-		model.bLoaded = false;
-	}
+	m_models.clear();
+	CMDKglTF::GetInstance()->Clear();
 
 	for (MDKTexture& texture : m_textures)
 	{

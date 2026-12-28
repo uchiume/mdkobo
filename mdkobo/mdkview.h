@@ -2,6 +2,8 @@
 #define MDKVIEW_H
 
 #include <glm/glm.hpp>
+#include <string>
+#include <vector>
 
 extern HINSTANCE g_hInst;
 
@@ -14,7 +16,8 @@ public:
 	CMDKView();
 	virtual ~CMDKView();
 
-	bool SetFileName(const TCHAR* pszName);
+	// 表示する glTF ファイル (0 個なら立方体だけ)。Init の前に設定する
+	void SetFileNames(const TCHAR* const* ppszNames, int nCount);
 	void SetMode(int nMode) { m_nMode = nMode; }
 	bool Init(int nWidth, int nHeight);
 	void Draw();
@@ -46,7 +49,7 @@ private:
 
 	HWND m_hWnd;
 	CMDKVulkan* m_pVulkan;		// 初期化に成功したら設定する
-	TCHAR m_szFile[_MAX_PATH];	// 読み込む glTF ファイル (空なら読み込まない)
+	std::vector<std::basic_string<TCHAR>> m_files;	// 読み込む glTF ファイル (空なら読み込まない)
 	int m_nMode;
 
 	glm::mat4 m_ViewMatrix;

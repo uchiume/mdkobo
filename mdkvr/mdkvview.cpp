@@ -45,6 +45,18 @@ CMdkvView::CMdkvView() :
 {
 }
 
+void CMdkvView::SetglTFFiles(const TCHAR* const* ppszNames, int nCount)
+{
+	m_glTFFiles.clear();
+	for (int i = 0; ppszNames != NULL && i < nCount; i++)
+	{
+		if (ppszNames[i] != NULL && ppszNames[i][0] != _T('\0'))
+		{
+			m_glTFFiles.push_back(ppszNames[i]);
+		}
+	}
+}
+
 CMdkvView::~CMdkvView()
 {
 }
@@ -536,7 +548,12 @@ bool CMdkvView::InitVR()
 		}
 		// インスタンスとデバイスは CreateVulkanInstance などでランタイムに作ってもらう。
 		// フレームの同期は xrWaitFrame で取るので、コンパニオンウィンドウの表示では vsync を待たない
-		if (!m_pVulkan->InitStereo(m_hWnd, m_glTFFile.c_str(), this, nApiVersion, false))
+		std::vector<const TCHAR*> files;
+		for (const std::basic_string<TCHAR>& file : m_glTFFiles)
+		{
+			files.push_back(file.c_str());
+		}
+		if (!m_pVulkan->InitStereo(m_hWnd, files.data(), (uint32_t)files.size(), this, nApiVersion, false))
 		{
 			return false;
 		}
@@ -660,7 +677,12 @@ bool CMdkvView::InitVR_Emu()
 
 	// ランタイムは無いので、Vulkan のインスタンスとデバイスは CMDKVulkan が直接作る (Vulkan 1.1)。
 	// xrWaitFrame も無いので、コンパニオンウィンドウの vsync でループの速さを抑える
-	if (!m_pVulkan->InitStereo(m_hWnd, m_glTFFile.c_str(), NULL, VK_API_VERSION_1_1, true))
+	std::vector<const TCHAR*> files;
+	for (const std::basic_string<TCHAR>& file : m_glTFFiles)
+	{
+		files.push_back(file.c_str());
+	}
+	if (!m_pVulkan->InitStereo(m_hWnd, files.data(), (uint32_t)files.size(), NULL, VK_API_VERSION_1_1, true))
 	{
 		return false;
 	}

@@ -21,7 +21,8 @@ This repository also contains [mdkvr](#mdkvr-vr-viewer), a VR viewer built with 
   - Vertex data and indices shared by several primitives are read once and uploaded to the GPU once
   - Each node is drawn with its world matrix, and each primitive with its material's base color and base color texture
   - Materials with the alpha mode `BLEND` are drawn transparent (see [Transparency](#transparency))
-  - Plays the first animation of the file in a loop (translation, rotation, scale, and skins; see [Animation](#animation))
+  - Several glTF files can be shown together (see [Running](#running))
+  - Plays the first animation of each file in a loop (translation, rotation, scale, and skins; see [Animation](#animation))
   - Texture images: PNG (decoded to RGBA with [LodePNG](https://github.com/lvandeve/lodepng)) and DDS (DXT1, DXT3, DXT5, uploaded compressed as BC1, BC2, BC3 with the mipmaps in the file, read in the same way as `loadDDS` in the [opengl-tutorial](https://www.opengl-tutorial.org/beginners-tutorials/tutorial-5-a-textured-cube/)). The format is detected from the image data, so a DDS file can be referenced from `uri`
 - GPU-driven rendering
   - The vertices and indices of all models are stored in one vertex buffer and one index buffer in device-local memory (VRAM). If a buffer does not fit in VRAM, it is placed in main memory instead, which the GPU reads over PCIe (see [GPU memory](#gpu-memory))
@@ -163,13 +164,13 @@ The output is written to `x64\Debug\` or `x64\Release\`:
 ## Running
 
 ```bat
-mdkobo.exe [mode] [model.gltf | model.glb]
+mdkobo.exe [mode] [model.gltf | model.glb ...]
 ```
 
 | Argument | Meaning |
 | --- | --- |
 | `mode` | `0`: do not show the built-in cube (it is still loaded; only its display is turned off)<br>Other values: show the built-in cube (default when omitted is `1`) |
-| `model.gltf` / `model.glb` | glTF model to show. If it is omitted or cannot be loaded, no glTF model is shown |
+| `model.gltf` / `model.glb` | glTF models to show. Several files can be given, and all of them are shown together, each at the position stored in its file (up to 31 files). A file that cannot be loaded is skipped. If none is given, no glTF model is shown |
 
 Examples:
 
@@ -177,9 +178,10 @@ Examples:
 mdkobo.exe                       :: built-in cube only
 mdkobo.exe 1 model.gltf          :: built-in cube and the glTF model
 mdkobo.exe 0 model.gltf          :: the glTF model only
+mdkobo.exe 0 a.gltf b.glb        :: two glTF models together
 ```
 
-The glTF file is the second argument, so pass a mode before it.
+The glTF files start at the second argument, so pass a mode before them.
 
 When a glTF file is given, the initial view is fitted to the models that are shown: the camera looks at the center of their bounding box, from the default direction, at the distance where the whole box is on the screen. (With a mode other than `0` the built-in cube is included.) The clipping distances and the zoom range follow the size of the models. Without a glTF file, the camera starts at (4, 3, -3) and looks at the origin.
 
@@ -290,7 +292,7 @@ The order is decided for whole objects, so transparent objects that intersect, o
 
 ### Animation
 
-If the glTF file has animations, the first one is played in a loop, from its first keyframe to its last, in both mdkobo and mdkvr. Switching between animations is not available yet.
+If a glTF file has animations, its first one is played in a loop, from its first keyframe to its last, in both mdkobo and mdkvr. When several files are shown, the animation of each file is played at the same time, and each one loops over its own length. Switching between animations is not available yet.
 
 - `translation`, `rotation`, and `scale` are animated, with `STEP`, `LINEAR` (spherical linear interpolation for rotations), and `CUBICSPLINE` interpolation. Morph target `weights` are not animated. Nodes written with a `matrix`, which glTF does not allow to animate, are animated too: when an animation targets one, its matrix is split into translation, rotation, and scale when the model is loaded (a shear, if any, is lost).
 - The pose is updated at a fixed rate of 20 updates per second, while the frames are still drawn at the full frame rate. When at least 0.05 seconds have passed since the last update, the pose at the current time is computed. Otherwise nothing is done, and the frame is drawn with the previous pose.
@@ -328,7 +330,7 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 
 | File | Contents |
 | --- | --- |
-| `mdkobo\mdkobo.cpp` | Entry point (takes the mode and the glTF file name from the command line) and message loop |
+| `mdkobo\mdkobo.cpp` | Entry point (takes the mode and the glTF file names from the command line) and message loop |
 | `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls (camera), frame rate measurement, and the title bar display. It draws through `CMDKVulkan` and does not use Vulkan itself |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information) |
 | `version.h` | Version number shared by `mdkobo.exe`, `mdkvr.exe`, and `mdkvulkan.dll` |
@@ -339,7 +341,7 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkvulkan\res\cull.comp` | Compute shader for the early and late culling passes (LOD selection, frustum culling, and occlusion culling). It counts the instances of the indirect draw commands and writes the instance lists |
 | `mdkvulkan\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
 | `mdkvulkan\res\skin.comp` | Compute shader that moves the vertices of a skinned shape with its joint matrices when the pose changes |
-| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF from a file or from the DLL's resources with the glTF SDK and returns materials, meshes, shared vertex data and indices, nodes (with `MSFT_lod`), textures, decoded images (PNG and DDS), skins, and animations as plain structures, so that `mdkobo` does not need to link the glTF SDK. `ApplyAnimation` sets the nodes to the pose of an animation at a given time |
+| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF from a file or from the DLL's resources with the glTF SDK and returns materials, meshes, shared vertex data and indices, nodes (with `MSFT_lod`), textures, decoded images (PNG and DDS), skins, and animations as plain structures, so that `mdkobo` does not need to link the glTF SDK. `ApplyAnimation` sets the nodes to the pose of an animation at a given time. The single instance keeps every model it has loaded, and `SelectModel` chooses the one that the getters and `ApplyAnimation` use |
 | `mdkgltf\mdkgltf.rc` | Resources of the DLL (the built-in cube). The resource type is `GLTF` and the name is the file name, so that the `uri`s in `Cube.gltf` find the other files |
 | `mdkgltf\res\Cube.gltf` / `Cube.bin` | Built-in cube model |
 | `mdkgltf\res\Cube.png` / `Cube.dds` | Built-in cube texture (`Cube.gltf` uses `Cube.png`) |
@@ -368,15 +370,15 @@ The same GPU features as mdkobo (see [Requirements](#requirements)), and an Open
 ### Running
 
 ```bat
-mdkvr.exe [mode] [model.gltf | model.glb]
+mdkvr.exe [mode] [model.gltf | model.glb ...]
 ```
 
 | Argument | Meaning |
 | --- | --- |
 | `mode` | Omitted or `0`: render to the HMD through OpenXR. Any other value (e.g. `1`): emulation mode, without a VR device |
-| `model.gltf` / `model.glb` | glTF model to show together with the built-in cube. If it is omitted or cannot be loaded, only the cube is shown |
+| `model.gltf` / `model.glb` | glTF models to show together with the built-in cube. Several files can be given, as in mdkobo. If none is given or none can be loaded, only the cube is shown |
 
-The glTF file is the second argument, so pass a mode before it, for example `mdkvr.exe 1 model.gltf`.
+The glTF files start at the second argument, so pass a mode before them, for example `mdkvr.exe 1 model.gltf`.
 
 The scene is neither moved nor scaled: the built-in cube (a 2 m cube centered at the origin) and the glTF model are drawn at the position and size stored in the file, in meters, as in mdkobo. With an HMD the origin is the center of the tracking space on the floor, so the cube surrounds you and a model may overlap it.
 
@@ -396,7 +398,7 @@ These values are constants at the top of the emulation section in `mdkvview.cpp`
 
 | File | Contents |
 | --- | --- |
-| `mdkvr\mdkvr.cpp` | Entry point (takes the mode and the glTF file name from the command line) and message loop |
+| `mdkvr\mdkvr.cpp` | Entry point (takes the mode and the glTF file names from the command line) and message loop |
 | `mdkvr\mdkvview.cpp` / `.h` | Window, OpenXR instance, session, swapchains and frame loop, eye poses and projection matrices, and emulation mode. It implements `IMDKVulkanCreator` so that `mdkvulkan.dll` creates the Vulkan instance and device through the OpenXR runtime |
 | `mdkvr\mdkvr.rc` / `resource.h` | Resources (icon, version information) |
 

@@ -12,7 +12,7 @@ extern HINSTANCE g_hInst;	// mdkvulkan.dll
 struct MDKVulkanState
 {
 	HWND m_hWnd = NULL;
-	TCHAR m_szFile[_MAX_PATH] = {};
+	std::vector<std::basic_string<TCHAR>> m_files;		// 表示する glTF ファイル
 	bool m_bStereo = false;								// true : VR (両目)、false : ウィンドウ
 	uint32_t m_nViewCount = 1;							// multiview のビューの数 (ウィンドウ : 1、VR : 2)
 	int m_nMode = 1;									// ウィンドウ : 0 ならリソースの立方体を表示しない
@@ -166,7 +166,7 @@ void CMDKVulkan::SetLights(const MDKLight* pLights, uint32_t nCount)
 //-----------------------------------------------------------------------------
 // ウィンドウ (mdkobo)
 //-----------------------------------------------------------------------------
-bool CMDKVulkan::Init(HWND hWnd, const TCHAR* pszFile, int nMode)
+bool CMDKVulkan::Init(HWND hWnd, const TCHAR* const* ppszFiles, uint32_t nFileCount, int nMode)
 {
 	if (m_p->m_instance != VK_NULL_HANDLE)
 	{
@@ -176,10 +176,13 @@ bool CMDKVulkan::Init(HWND hWnd, const TCHAR* pszFile, int nMode)
 	m_p->m_bStereo = false;
 	m_p->m_nViewCount = 1;
 	m_p->m_nMode = nMode;
-	m_p->m_szFile[0] = _T('\0');
-	if (pszFile != NULL && _tcsncpy_s(m_p->m_szFile, _countof(m_p->m_szFile), pszFile, _TRUNCATE) != 0)
+	m_p->m_files.clear();
+	for (uint32_t i = 0; ppszFiles != NULL && i < nFileCount; i++)
 	{
-		return false;
+		if (ppszFiles[i] != NULL && ppszFiles[i][0] != _T('\0'))
+		{
+			m_p->m_files.push_back(ppszFiles[i]);
+		}
 	}
 
 	bool bResult = InitVulkan(NULL, VK_API_VERSION_1_1);
@@ -295,7 +298,7 @@ const TCHAR* CMDKVulkan::GetPresentModeName() const
 //-----------------------------------------------------------------------------
 // VR (mdkvr)
 //-----------------------------------------------------------------------------
-bool CMDKVulkan::InitStereo(HWND hWnd, const TCHAR* pszFile, IMDKVulkanCreator* pCreator, uint32_t nMinApiVersion, bool bVSync)
+bool CMDKVulkan::InitStereo(HWND hWnd, const TCHAR* const* ppszFiles, uint32_t nFileCount, IMDKVulkanCreator* pCreator, uint32_t nMinApiVersion, bool bVSync)
 {
 	if (m_p->m_instance != VK_NULL_HANDLE)
 	{
@@ -305,10 +308,13 @@ bool CMDKVulkan::InitStereo(HWND hWnd, const TCHAR* pszFile, IMDKVulkanCreator* 
 	m_p->m_bStereo = true;
 	m_p->m_nViewCount = MDK_EYE_COUNT;
 	m_p->m_bVSync = bVSync;
-	m_p->m_szFile[0] = _T('\0');
-	if (pszFile != NULL && _tcsncpy_s(m_p->m_szFile, _countof(m_p->m_szFile), pszFile, _TRUNCATE) != 0)
+	m_p->m_files.clear();
+	for (uint32_t i = 0; ppszFiles != NULL && i < nFileCount; i++)
 	{
-		return false;
+		if (ppszFiles[i] != NULL && ppszFiles[i][0] != _T('\0'))
+		{
+			m_p->m_files.push_back(ppszFiles[i]);
+		}
 	}
 
 	if (!InitVulkan(pCreator, nMinApiVersion))
@@ -1054,7 +1060,7 @@ bool CMDKVulkan::LoadScene()
 	MDKVulkanContext context = { m_p->m_physicalDevice, m_p->m_device, m_p->m_queue, m_p->m_commandPool, m_p->m_renderPass,
 		m_p->m_nViewCount, m_p->m_bMultiDrawIndirect, m_p->m_nMaxDrawIndirectCount, m_p->m_bSamplerMinMax, m_p->m_bTextureCompressionBC, m_p->m_bMemoryBudget };
 	m_p->m_pScene = new CMDKScene();
-	m_p->m_pScene->SetglTFFile(m_p->m_szFile);
+	m_p->m_pScene->SetglTFFiles(m_p->m_files);
 	m_p->m_pScene->SetWorld(m_p->m_World);
 	m_p->m_pScene->SetLights(m_p->m_lights);
 	VkExtent2D extent = { m_p->m_nRenderWidth, m_p->m_nRenderHeight };

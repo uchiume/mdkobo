@@ -41,7 +41,6 @@ CMDKView::CMDKView()
 	, m_nClientWidth(0)
 	, m_nClientHeight(0)
 {
-	m_szFile[0] = _T('\0');
 	m_nMode = 1;
 }
 
@@ -133,14 +132,16 @@ LRESULT CALLBACK CMDKView::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 	return ::DefWindowProc(hWnd, msg, wParam, lParam);
 }
 
-bool CMDKView::SetFileName(const TCHAR* pszName)
+void CMDKView::SetFileNames(const TCHAR* const* ppszNames, int nCount)
 {
-	errno_t err = _tcsncpy_s(m_szFile, _countof(m_szFile), pszName, _TRUNCATE);
-	if (err != 0)
+	m_files.clear();
+	for (int i = 0; ppszNames != NULL && i < nCount; i++)
 	{
-		return false;
+		if (ppszNames[i] != NULL && ppszNames[i][0] != _T('\0'))
+		{
+			m_files.push_back(ppszNames[i]);
+		}
 	}
-	return true;
 }
 
 bool CMDKView::Init(int nWidth, int nHeight)
@@ -184,7 +185,12 @@ bool CMDKView::Init(int nWidth, int nHeight)
 	OnSize(rcClient.right - rcClient.left, rcClient.bottom - rcClient.top);
 
 	CMDKVulkan* pVulkan = CMDKVulkan::GetInstance();
-	if (!pVulkan->Init(m_hWnd, m_szFile, m_nMode))
+	std::vector<const TCHAR*> files;
+	for (const std::basic_string<TCHAR>& file : m_files)
+	{
+		files.push_back(file.c_str());
+	}
+	if (!pVulkan->Init(m_hWnd, files.data(), (uint32_t)files.size(), m_nMode))
 	{
 		::DestroyWindow(m_hWnd);
 		m_hWnd = NULL;
@@ -405,7 +411,7 @@ void CMDKView::InitializeVP()
 void CMDKView::FitToScene()
 {
 	glm::vec3 vMin, vMax;
-	if (m_szFile[0] == _T('\0') || !m_pVulkan->GetSceneBounds(&vMin[0], &vMax[0]))
+	if (m_files.empty() || !m_pVulkan->GetSceneBounds(&vMin[0], &vMax[0]))
 	{
 		return;
 	}

@@ -231,10 +231,18 @@ struct MDKglTFAnimation
 class MDKGLTF_API CMDKglTF {
 public:
 	static CMDKglTF* GetInstance();
+
+	// 複数のモデルを持てる。読み込みに成功するたびにモデルを追加し (番号は 0, 1, ... の順)、それを選んだ状態にする。
+	// 読めなかったときは何も追加せず、選んでいたモデルもそのまま。
+	// 下の Get... と ApplyAnimation は、選んでいるモデルのデータを使う
 	bool LoadglTF(const TCHAR* pszName);
 	// mdkgltf.dll のリソース (種類 "GLTF"、名前はファイル名) から読む。
 	// glTF の中の uri (.bin や画像) も同じ種類のリソースから、uri を名前として探す
 	bool LoadglTFResource(const TCHAR* pszName);
+	int GetModelCount() const;
+	bool SelectModel(int nModel);		// 範囲外なら false (選んでいるモデルは変わらない)
+	int GetSelectedModel() const;		// モデルがなければ -1
+	void Clear();						// 全モデルを捨てる (ポインタで返したデータも無効になる)
 
 	int GetMaterialCount() const;
 	bool GetMaterial(int nIndex, MDKglTFMaterial* pMaterial) const;
@@ -267,6 +275,9 @@ private:
 	bool LoadModel(std::unique_ptr<Microsoft::glTF::IStreamReader> streamReader, const std::filesystem::path& pathFile);
 
 	struct MDKglTFData;		// 読み込んだデータ (中身は mdkgltf.cpp)
-	MDKglTFData* m_pData;
+	struct ModelList;		// 読み込んだ全モデル (中身は mdkgltf.cpp)
+	ModelList* m_pModels;
+	MDKglTFData* m_pData;	// 選んでいるモデル (m_pModels の 1 つ。なければ NULL)
+	int m_nSelected;
 };
 

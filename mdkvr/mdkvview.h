@@ -29,8 +29,8 @@ public:
 	static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 	// 0 : OpenXR (VR 機器)、0 以外 : Emulation (VR 機器なし)。Init の前に設定する
 	void SetMode(int nMode) { m_nMode = nMode; }
-	// リソースの立方体と一緒に表示する glTF ファイル (空なら立方体だけ)。Init の前に設定する
-	void SetglTFFile(const TCHAR* pszName) { m_glTFFile = (pszName != NULL) ? pszName : _T(""); }
+	// リソースの立方体と一緒に表示する glTF ファイル (0 個なら立方体だけ)。Init の前に設定する
+	void SetglTFFiles(const TCHAR* const* ppszNames, int nCount);
 
 	// IMDKVulkanCreator : OpenXR 経由で Vulkan のインスタンスとデバイスを作る
 	bool CreateVulkanInstance(const void* pCreateInfo, MDK_PFN_VOID pfnGetInstanceProcAddr, void** ppInstance) override;
@@ -105,7 +105,7 @@ private:
 	int m_nWidth;	// companion window size
 	int m_nHeight;
 	int m_nMode;	// 0 : OpenXR、0 以外 : Emulation
-	std::basic_string<TCHAR> m_glTFFile;
+	std::vector<std::basic_string<TCHAR>> m_glTFFiles;
 
 	// フレームレートの表示 (タイトルバー)
 	std::string m_strTitle;		// "MDKVR - <HMD の名前>" または "MDKVR - Emulation"

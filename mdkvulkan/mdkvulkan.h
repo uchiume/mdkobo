@@ -112,9 +112,9 @@ public:
 	//-------------------------------------------------------------------------
 	// ウィンドウ (mdkobo)
 	//-------------------------------------------------------------------------
-	// hWnd に描く。pszFile は表示する glTF ファイル (空なら立方体だけ)。
+	// hWnd に描く。ppszFiles は表示する nFileCount 個の glTF ファイル (0 個なら立方体だけ)。
 	// nMode が 0 のときはリソースの立方体を表示しない
-	bool Init(HWND hWnd, const TCHAR* pszFile, int nMode);
+	bool Init(HWND hWnd, const TCHAR* const* ppszFiles, uint32_t nFileCount, int nMode);
 	// 1 フレームを描いて表示する。行列は glm::mat4 と同じ列優先の 16 個の float
 	// (投影行列は Vulkan 用 : 深度 0..1、Y 軸が下向き)
 	MDKDrawResult Draw(const float* pView, const float* pProjection);
@@ -129,12 +129,12 @@ public:
 	//-------------------------------------------------------------------------
 	// 初期化の順 : InitStereo → (OpenXR のセッション作成) → SelectSwapchainFormat → SetupStereoRenderTargets
 	//             → (OpenXR の swapchain 作成) → SetEyeSwapchainImages
-	// hWnd はコンパニオンウィンドウ。pszFile は表示する glTF ファイル (空なら立方体だけ)。
+	// hWnd はコンパニオンウィンドウ。ppszFiles は表示する nFileCount 個の glTF ファイル (0 個なら立方体だけ)。
 	// pCreator が NULL なら Vulkan のインスタンスとデバイスを直接作る。
 	// nMinApiVersion は Vulkan の最低バージョン (VK_MAKE_API_VERSION の値。multiview のため 1.1 以上にする)。
 	// bVSync が true ならコンパニオンウィンドウの表示で vsync を待つ (Emulation でループの速さを抑える)。
 	// false なら待たない (フレームの同期は xrWaitFrame で取る)
-	bool InitStereo(HWND hWnd, const TCHAR* pszFile, IMDKVulkanCreator* pCreator, uint32_t nMinApiVersion, bool bVSync);
+	bool InitStereo(HWND hWnd, const TCHAR* const* ppszFiles, uint32_t nFileCount, IMDKVulkanCreator* pCreator, uint32_t nMinApiVersion, bool bVSync);
 
 	// OpenXR のセッションを作るときに渡す
 	void GetGraphicsBinding(MDKGraphicsBinding* pBinding) const;

@@ -3,14 +3,15 @@
 
 HINSTANCE g_hInst;
 int g_nMode = 1;			// 0 : リソースの立方体を表示しない、0 以外 : 立方体も表示する
-TCHAR g_szFile[_MAX_PATH];	// コマンドラインで指定された glTF ファイル (なければ空)
+const TCHAR* const* g_ppszFiles = NULL;	// コマンドラインで指定された glTF ファイル
+int g_nFileCount = 0;
 
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow)
 {
 	CMDKView viewer;
 	viewer.SetMode(g_nMode);
-	viewer.SetFileName(g_szFile);
+	viewer.SetFileNames(g_ppszFiles, g_nFileCount);
 
 	bool bRet = viewer.Init(1124, 630);
 	if (bRet != true)
@@ -38,10 +39,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 }
 
 
-// 使い方 : mdkobo.exe [mode] [file]
+// 使い方 : mdkobo.exe [mode] [file ...]
 //   mode : 0       : リソースの立方体を表示しない (読み込みはする)
 //          0 以外  : リソースの立方体も表示する (省略時は 1)
-//   file : 表示する glTF ファイル (.gltf / .glb)
+//   file : 表示する glTF ファイル (.gltf / .glb)。複数指定すると全部を一緒に表示する
 int _tmain(int argc, _TCHAR* argv[])
 {
 	TCHAR szMode[4] = _T("1");
@@ -56,8 +57,8 @@ int _tmain(int argc, _TCHAR* argv[])
 
 	if (argc >= 3)
 	{
-		errno_t err = _tcsncpy_s(g_szFile, _countof(g_szFile), argv[2], _TRUNCATE);
-		if (err != 0) return -1;
+		g_ppszFiles = argv + 2;
+		g_nFileCount = argc - 2;
 	}
 
 	g_hInst = ::GetModuleHandle(NULL);

@@ -1761,17 +1761,58 @@ CMDKglTF* CMDKglTF::GetInstance()
     return &instance;
 }
 
+// 読み込んだ全モデル (読み込んだ順)
+struct CMDKglTF::ModelList
+{
+    std::vector<MDKglTFData*> models;
+};
+
 CMDKglTF::CMDKglTF()
-    : m_pData(NULL)
+    : m_pModels(new ModelList())
+    , m_pData(NULL)
+    , m_nSelected(-1)
 {
     return;
 }
 
 CMDKglTF::~CMDKglTF()
 {
-    delete m_pData;
-    m_pData = NULL;
+    Clear();
+    delete m_pModels;
+    m_pModels = NULL;
     return;
+}
+
+int CMDKglTF::GetModelCount() const
+{
+    return (int)m_pModels->models.size();
+}
+
+bool CMDKglTF::SelectModel(int nModel)
+{
+    if (nModel < 0 || nModel >= GetModelCount())
+    {
+        return false;
+    }
+    m_nSelected = nModel;
+    m_pData = m_pModels->models[nModel];
+    return true;
+}
+
+int CMDKglTF::GetSelectedModel() const
+{
+    return m_nSelected;
+}
+
+void CMDKglTF::Clear()
+{
+    for (MDKglTFData* pData : m_pModels->models)
+    {
+        delete pData;
+    }
+    m_pModels->models.clear();
+    m_pData = NULL;
+    m_nSelected = -1;
 }
 
 bool CMDKglTF::LoadglTF(const TCHAR* pszName)
@@ -1844,9 +1885,7 @@ bool CMDKglTF::LoadModel(std::unique_ptr<IStreamReader> streamReader, const fs::
         return false;
     }
 
-    // 前のデータを捨てて、読み直す
-    delete m_pData;
-    m_pData = NULL;
+    // 新しいモデルとして読む (読めたら追加して選ぶ。前のモデルはそのまま持っておく)
     MDKglTFData* pData = new MDKglTFData();
 
     try
@@ -1866,7 +1905,8 @@ bool CMDKglTF::LoadModel(std::unique_ptr<IStreamReader> streamReader, const fs::
         return false;
     }
 
-    m_pData = pData;
+    m_pModels->models.push_back(pData);
+    SelectModel(GetModelCount() - 1);
     return true;
 }
 

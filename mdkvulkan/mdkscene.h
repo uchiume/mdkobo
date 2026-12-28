@@ -27,12 +27,13 @@ struct MDKVulkanContext
 	bool bMemoryBudget;					// VK_EXT_memory_budget でメモリのヒープごとの予算と使用量が分かる
 };
 
-// 表示するモデルの種類。SetModelVisible で表示を切り替える
+// 表示するモデルの番号。SetModelVisible で表示を切り替える。
+// 0 番はリソースの立方体、1 番から順に SetglTFFiles で指定した glTF ファイル
 enum MDKModelType
 {
 	MDK_MODEL_RESOURCE = 0,		// リソースの立方体 (mdkgltf.dll のリソースの Cube.gltf)
-	MDK_MODEL_GLTF,				// コマンドラインで指定した glTF
-	MDK_MODEL_COUNT
+	MDK_MODEL_GLTF,				// 最初の glTF ファイル (2 つ目以降は MDK_MODEL_GLTF + 1, + 2, ...)
+	MDK_MAX_MODELS = 32			// モデルの数の上限 (カリングで、表示するモデルを 32 ビットのマスクで渡すため)
 };
 
 // 1 フレームの描画は 2 パスに分かれる
@@ -86,6 +87,7 @@ struct MDKDrawItem
 // 頂点バッファのスキン用の部分に書く。同じ組み合わせの primitive は、インデックスが違っても同じ頂点を使う
 struct MDKSkinShape
 {
+	int nModel;							// モデルの番号 (MDKModelType)
 	int nVertexData;					// glTF の頂点データ
 	int nSkin;							// glTF の skin
 	int32_t nBaseVertexOffset;			// 頂点バッファの中の、元の頂点 (UV をスキン用の部分にコピーする)
@@ -110,6 +112,11 @@ struct MDKModel
 	glm::vec3 vMin;					// モデル全体の範囲 (ワールド座標の AABB。bLoaded のときだけ有効)
 	glm::vec3 vMax;
 	std::vector<MDKDrawItem> items;
+
+	// アニメーションとスキン。CMDKglTF の中のこのモデルの番号 (SelectModel で選ぶ。読めなかったら -1)
+	int nglTFModel;
+	int nAnimationCount;				// glTF のアニメーションの数 (動く物体がなければ 0)
+	std::vector<uint32_t> skinJointFirst;	// glTF の skin -> m_jointMatrices の中の joint 0 の位置 (使えない skin は UINT32_MAX)
 };
 
 // テクスチャごとにまとめた間接描画コマンドの範囲 (テクスチャごとに vkCmdDrawIndexedIndirect を呼ぶ)
@@ -133,6 +140,7 @@ struct MDKTransparentDraw
 struct MDKAnimatedObject
 {
 	uint32_t nObject;					// GPU の物体の番号 (m_objectBuffer の中の位置)
+	int nModel;							// モデルの番号 (MDKModelType)
 	int nNode;							// 位置を決める glTF のノード
 	glm::vec3 vLocalMin;				// 形状の範囲 (モデル座標の AABB)
 	glm::vec3 vLocalMax;
@@ -172,8 +180,9 @@ public:
 	CMDKScene();
 	virtual ~CMDKScene();
 
-	// 表示する glTF ファイル (Init で読む)。空ならリソースの立方体だけを表示する
-	void SetglTFFile(const TCHAR* pszName);
+	// 表示する glTF ファイル (Init で読む)。リソースの立方体の後に、この順でモデル 1, 2, ... になる。
+	// 空ならリソースの立方体だけを表示する。MDK_MAX_MODELS - 1 個まで (それより後は読まない)
+	void SetglTFFiles(const std::vector<std::basic_string<TCHAR>>& files) { m_glTFFiles = files; }
 	// シーンの配置 (全モデルに掛けるワールド変換) とライト (空ならデフォルトのライト)。Init の前に設定する
 	void SetWorld(const glm::mat4& World) { m_World = World; }
 	void SetLights(const std::vector<MDKLight>& lights) { m_lights = lights; }
@@ -211,15 +220,17 @@ public:
 	bool IsLodEnabled() const;
 	void SetLodEnabled(bool bEnable);
 
-	// 表示の切り替え。位置と大きさはモデルのデータにシーンの配置 (m_World) を掛けたもの (重なってもよい)
-	bool IsModelLoaded(MDKModelType type) const;
-	bool IsModelVisible(MDKModelType type) const;
+	// 表示の切り替え。nModel はモデルの番号 (MDKModelType)。
+	// 位置と大きさはモデルのデータにシーンの配置 (m_World) を掛けたもの (重なってもよい)
+	bool IsModelLoaded(int nModel) const;
+	bool IsModelVisible(int nModel) const;
 	bool GetVisibleBounds(glm::vec3* pMin, glm::vec3* pMax) const;
-	void SetModelVisible(MDKModelType type, bool bVisible);
+	void SetModelVisible(int nModel, bool bVisible);
 
-	// アニメーション (コマンドラインで指定した glTF のもの)。アニメーションがなければ 0
+	// アニメーション。モデルごとのアニメーションの数の最大 (アニメーションがなければ 0)
 	int GetAnimationCount() const;
-	// アニメーション nAnimation を再生開始から dTime 秒の姿勢にする (アニメーションの長さで繰り返す)。
+	// 各モデルのアニメーション nAnimation を、再生開始から dTime 秒の姿勢にする (モデルごとに、そのアニメーションの長さで繰り返す)。
+	// nAnimation 番のアニメーションがないモデルは動かさない。
 	// 動く物体の位置と境界球を CPU で計算し直し、GPU には次の BeginFrame で送る
 	bool UpdateAnimation(int nAnimation, double dTime);
 
@@ -235,8 +246,8 @@ private:
 	MDKBuffer m_cullUniformBuffer;				// カリングの視錐台・LOD の視点など (CullUniforms)。SetViewProjection で書き換える
 	VkSampler m_sampler;
 	std::vector<MDKTexture> m_textures;		// 0 番は白 1x1 (テクスチャのないマテリアル用)
-	MDKModel m_models[MDK_MODEL_COUNT];
-	std::basic_string<TCHAR> m_glTFFile;
+	std::vector<MDKModel> m_models;			// 0 番はリソースの立方体、1 番から glTF ファイル (MDKModelType)
+	std::vector<std::basic_string<TCHAR>> m_glTFFiles;
 	glm::mat4 m_World;						// シーンの配置 (全モデルに掛けるワールド変換)
 	std::vector<MDKLight> m_lights;			// ライト (ワールド座標)。Init で、空ならデフォルトのライトを入れる
 	glm::mat4 m_Views[MAX_VIEWS];
@@ -261,8 +272,8 @@ private:
 	std::vector<MDKTransparentDraw> m_transparentDraws;	// 半透明の物体 (Draw で奥から順に並べ替える)
 	uint32_t m_nObjectCount;
 
-	// アニメーション
-	int m_nAnimationCount;						// glTF のアニメーションの数 (動く物体がなければ 0)
+	// アニメーション (全モデルの分)
+	int m_nAnimationCount;						// モデルごとのアニメーションの数の最大
 	std::vector<MDKAnimatedObject> m_animatedObjects;
 	std::vector<MDKObjectTransform> m_animatedTransforms;	// m_animatedObjects と同じ並びの、GPU に送るデータ
 	// 間接描画コマンドの番号 -> その半透明の物体の m_animatedObjects の番号 (-1 は動かない)。
@@ -272,9 +283,8 @@ private:
 	void* m_pAnimationStaging;					// m_animationStaging をマップしたアドレス
 	bool m_bAnimationChanged;					// UpdateAnimation で変わり、まだ GPU に送っていない
 
-	// スキン (コマンドラインで指定した glTF のもの)
+	// スキン (全モデルの分。joint はモデルごとの MDKModel::skinJointFirst から)
 	std::vector<MDKSkinShape> m_skinShapes;
-	std::vector<uint32_t> m_skinJointFirst;		// glTF の skin -> m_jointMatrices の中の joint 0 の位置 (使えない skin は UINT32_MAX)
 	std::vector<glm::mat4> m_jointMatrices;		// joint のワールド行列 * inverseBindMatrix (skin.comp が使う。glTF のモデル座標)
 	std::vector<glm::mat4> m_jointWorlds;		// シーンの配置 * joint のワールド行列 (境界球の計算に使う)
 	std::vector<uint32_t> m_skinSource;			// skin.comp が読む元の頂点 (1 頂点 12 ワード)。GPU に転送したら捨てる
@@ -320,9 +330,10 @@ private:
 	uint32_t m_nPyramidLevels;
 
 	bool CreateTexture(VkFormat format, uint32_t nWidth, uint32_t nHeight, uint32_t nMipCount, const void* pData, VkDeviceSize nDataSize, uint32_t* pnTexture);
-	bool LoadglTFModel(MDKModel* pModel);
-	int AddSkinShape(const MDKglTFVertexData& vertex, int nVertexData, int nSkin, int32_t nBaseVertexOffset);
-	void UpdateSkinMatrices();
+	bool LoadModel(int nModel, const TCHAR* pszFile, bool bResource);
+	bool LoadglTFModel(int nModel);
+	int AddSkinShape(int nModel, const MDKglTFVertexData& vertex, int nVertexData, int nSkin, int32_t nBaseVertexOffset);
+	void UpdateSkinMatrices(int nModel);
 	void UpdateSkinBounds(MDKSkinShape& shape) const;
 	bool BuildGPUScene();
 	bool CreateSkinning();

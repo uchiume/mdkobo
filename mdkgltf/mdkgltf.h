@@ -72,6 +72,10 @@ struct MDKglTFVertexData
 	const float* pPositions;			// POSITION   : xyz * nVertexCount
 	const float* pNormals;				// NORMAL     : xyz * nVertexCount (なければ NULL)
 	const float* pTexCoords;			// TEXCOORD_0 : uv  * nVertexCount (なければ NULL)
+	// スキン (JOINTS_0 と WEIGHTS_0。両方があって数が合うときだけ。なければ NULL)。
+	// joint の番号は、この頂点を使うノードの skin の pJoints のインデックス
+	const unsigned short* pJoints;		// JOINTS_0  : 4 * nVertexCount
+	const float* pWeights;				// WEIGHTS_0 : 4 * nVertexCount (正規化された整数で書かれていても float にしてある)
 };
 
 // glTF の mesh.primitives の 1 つ
@@ -87,6 +91,8 @@ struct MDKglTFPrimitive
 	int nIndexData;						// インデックスデータの番号 (三角形でなければ -1)。同じ indices の accessor を使う primitive は
 										// 同じ番号で、pIndices も同じデータを指す (別々のメッシュでも同じ形状だと分かる)
 	int nMaterial;						// materials のインデックス (なければ -1)
+	const unsigned short* pJoints;		// nVertexData の頂点データと同じもの
+	const float* pWeights;
 };
 
 // 画像の形式。pData にミップマップのレベル 0, 1, ... の順に詰めて入れてある
@@ -158,6 +164,19 @@ struct MDKglTFNode
 	// 例えば { 0.5, 0.2, 0.01 } なら LOD 0 は 0.5 以上、LOD 1 は 0.2 以上 0.5 未満、LOD 2 は 0.01 以上 0.2 未満で、0.01 未満は描かない
 	unsigned int nScreenCoverageCount;
 	const float* pScreenCoverages;		// (なければ NULL)
+
+	int nSkin;							// skins のインデックス (GetSkin で取得。なければ -1)。nMesh の頂点を、このノードではなく skin の joint で動かす
+};
+
+// glTF の skin。頂点の joint の番号 n は pJoints[n] のノードを指す。
+// joint 行列 = (メッシュのノードの worldMatrix の逆行列) * (pJoints[n] の worldMatrix) * (pInverseBindMatrices の n 番目)
+struct MDKglTFSkin
+{
+	const char* pszName;				// UTF-8 (名前がなければ "")
+	int nSkeleton;						// skeleton のノードのインデックス (なければ -1。描画には使わない)
+	unsigned int nJointCount;			// joint の数 (使えない skin は 0)
+	const int* pJoints;					// joint のノードのインデックス * nJointCount (なければ NULL)
+	const float* pInverseBindMatrices;	// 列優先の 4x4 行列 * nJointCount (ファイルになければ単位行列。なければ NULL)
 };
 
 // アニメーションで動かすノードの値 (glTF の animation.channels[].target.path)
@@ -231,6 +250,8 @@ public:
 	bool GetTexture(int nIndex, MDKglTFTexture* pTexture) const;
 	int GetImageCount() const;
 	bool GetImage(int nIndex, MDKglTFImage* pImage) const;
+	int GetSkinCount() const;
+	bool GetSkin(int nIndex, MDKglTFSkin* pSkin) const;
 	int GetAnimationCount() const;
 	bool GetAnimation(int nIndex, MDKglTFAnimation* pAnimation) const;
 	// アニメーション nAnimation の時刻 fTime (秒) の値を、動かすノードの translation, rotation, scale に入れ、

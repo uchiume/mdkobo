@@ -21,7 +21,7 @@ This repository also contains [mdkvr](#mdkvr-vr-viewer), a VR viewer built with 
   - Vertex data and indices shared by several primitives are read once and uploaded to the GPU once
   - Each node is drawn with its world matrix, and each primitive with its material's base color and base color texture
   - Materials with the alpha mode `BLEND` are drawn transparent (see [Transparency](#transparency))
-  - Plays the first animation of the file in a loop (translation, rotation, and scale; see [Animation](#animation))
+  - Plays the first animation of the file in a loop (translation, rotation, scale, and skins; see [Animation](#animation))
   - Texture images: PNG (decoded to RGBA with [LodePNG](https://github.com/lvandeve/lodepng)) and DDS (DXT1, DXT3, DXT5, uploaded compressed as BC1, BC2, BC3 with the mipmaps in the file, read in the same way as `loadDDS` in the [opengl-tutorial](https://www.opengl-tutorial.org/beginners-tutorials/tutorial-5-a-textured-cube/)). The format is detected from the image data, so a DDS file can be referenced from `uri`
 - GPU-driven rendering
   - The vertices and indices of all models are stored in one vertex buffer and one index buffer in device-local memory (VRAM). If a buffer does not fit in VRAM, it is placed in main memory instead, which the GPU reads over PCIe (see [GPU memory](#gpu-memory))
@@ -297,6 +297,16 @@ If the glTF file has animations, the first one is played in a loop, from its fir
 - Only the objects that can move are updated: the objects of the animated nodes and of their descendants, which are found when the model is loaded. Their model matrices and bounding spheres are computed on the CPU (`CMDKglTF::ApplyAnimation` and `CMDKScene::UpdateAnimation`), and copied into the per-object storage buffer at the start of the next frame. Frames without an update copy nothing.
 - The LOD nodes of an animated `MSFT_lod` node move with it, but the bounding sphere used to select the level stays where it was when the model was loaded. The view fitted to the model at startup does not follow the animation either.
 
+#### Skins
+
+Meshes with a skin (`JOINTS_0` and `WEIGHTS_0`, up to four joints per vertex) are moved by their joints, with the same 20 updates per second.
+
+- When the pose changes, the CPU computes the joint matrices (joint world matrix × inverse bind matrix), and the compute shader `skin.comp` moves the skinned vertices at the start of the next frame. It writes them into a part of the vertex buffer reserved for skinned shapes, so drawing and culling are the same as for other objects. Frames without an update do no skinning.
+- The skinned vertices are in the model space of the glTF file, as glTF specifies: the transform of the node that holds the mesh is not used.
+- Each pair of vertex data and skin is skinned once, even if several primitives or nodes use it.
+- The bounding sphere for culling is computed on the CPU from the bounds of the vertices of each joint, moved by that joint, so that it contains the skinned shape in any pose.
+- Normals are rotated by the blended joint matrix, without the inverse transpose, so they are slightly off when a joint has a non-uniform scale.
+
 ### Using the Vulkan validation layer
 
 The validation layer is not enabled in code. To use it, set these environment variables before starting the program:
@@ -328,7 +338,8 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkvulkan\res\scene.vert` / `scene.frag` | GLSL shaders shared by all models (compiled to SPIR-V with `glslc` at build time). The matrices are selected by `gl_ViewIndex` (always 0 in mdkobo) |
 | `mdkvulkan\res\cull.comp` | Compute shader for the early and late culling passes (LOD selection, frustum culling, and occlusion culling). It counts the instances of the indirect draw commands and writes the instance lists |
 | `mdkvulkan\res\depthreduce.comp` | Compute shader that builds one mip level of the depth pyramid |
-| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF from a file or from the DLL's resources with the glTF SDK and returns materials, meshes, shared vertex data and indices, nodes (with `MSFT_lod`), textures, decoded images (PNG and DDS), and animations as plain structures, so that `mdkobo` does not need to link the glTF SDK. `ApplyAnimation` sets the nodes to the pose of an animation at a given time |
+| `mdkvulkan\res\skin.comp` | Compute shader that moves the vertices of a skinned shape with its joint matrices when the pose changes |
+| `mdkgltf\mdkgltf.cpp` / `.h` | `CMDKglTF` (DLL): loads glTF from a file or from the DLL's resources with the glTF SDK and returns materials, meshes, shared vertex data and indices, nodes (with `MSFT_lod`), textures, decoded images (PNG and DDS), skins, and animations as plain structures, so that `mdkobo` does not need to link the glTF SDK. `ApplyAnimation` sets the nodes to the pose of an animation at a given time |
 | `mdkgltf\mdkgltf.rc` | Resources of the DLL (the built-in cube). The resource type is `GLTF` and the name is the file name, so that the `uri`s in `Cube.gltf` find the other files |
 | `mdkgltf\res\Cube.gltf` / `Cube.bin` | Built-in cube model |
 | `mdkgltf\res\Cube.png` / `Cube.dds` | Built-in cube texture (`Cube.gltf` uses `Cube.png`) |
@@ -394,7 +405,7 @@ These values are constants at the top of the emulation section in `mdkvview.cpp`
 - Materials use only the base color factor and the base color texture (with `TEXCOORD_0`). Metallic, roughness, normal, occlusion, and emissive maps are ignored. The alpha mode `MASK` is drawn as opaque.
 - All textures use the same sampler (linear, repeat); the glTF `samplers` are not used. JPEG images and the `MSFT_texture_dds` extension are not supported (a DDS file can be referenced directly from `uri`).
 - glTF primitives without normals are drawn with ambient light only.
-- glTF points and lines are not drawn. Animations, skins, morph targets, and cameras are not supported.
+- glTF points and lines are not drawn. Morph targets and cameras are not supported. Skins use only `JOINTS_0` and `WEIGHTS_0` (`JOINTS_1` and `WEIGHTS_1` are ignored).
 - Models can be shown or hidden only at startup (with the mode argument). There is no key or menu to switch them while running.
 - Texture mipmaps are not generated (DDS textures use the mipmaps in the file).
 - The light is fixed in the code: one directional light (from the upper front in the initial view) and ambient light. The shader also supports point and spot lights with the parameters of `KHR_lights_punctual` (`CMDKVulkan::SetLights`), but lights in glTF files are not read yet.

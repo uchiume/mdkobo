@@ -1,0 +1,65 @@
+#version 450
+
+// スキニング : ポーズが変わったときだけ、スキン付きの頂点を joint 行列で動かして頂点バッファに書く。
+// 描画 (scene.vert) は書いた頂点をほかの物体と同じように読む。
+// 1 回の dispatch で 1 つの形状 (頂点データと skin の組み合わせ) の頂点を処理する
+layout(local_size_x = 64) in;
+
+// 元の頂点。1 頂点 12 ワード : 位置 xyz, 法線 xyz, ウェイト xyzw (float), joint の番号 (16 ビット x 2 が 2 つ)
+layout(std430, binding = 0) readonly buffer Source {
+	uint src[];
+};
+
+// joint 行列 (joint のワールド行列 * inverseBindMatrix。glTF のモデル座標に動かす)
+layout(std430, binding = 1) readonly buffer Joints {
+	mat4 joints[];
+};
+
+// 頂点バッファのスキン付きの頂点の部分。1 頂点 8 float : 位置 xyz, 法線 xyz, UV (UV は書かない)
+layout(std430, binding = 2) buffer Destination {
+	float dst[];
+};
+
+layout(push_constant) uniform SkinParams {
+	uint srcFirst;			// Source の最初の頂点
+	uint dstFirst;			// Destination の最初の頂点
+	uint vertexCount;
+	uint jointFirst;		// この skin の joint 0 の Joints の位置
+};
+
+void main()
+{
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= vertexCount) {
+		return;
+	}
+
+	uint s = (srcFirst + i) * 12;
+	vec3 position = vec3(uintBitsToFloat(src[s]), uintBitsToFloat(src[s + 1]), uintBitsToFloat(src[s + 2]));
+	vec3 normal = vec3(uintBitsToFloat(src[s + 3]), uintBitsToFloat(src[s + 4]), uintBitsToFloat(src[s + 5]));
+	vec4 weights = vec4(uintBitsToFloat(src[s + 6]), uintBitsToFloat(src[s + 7]), uintBitsToFloat(src[s + 8]), uintBitsToFloat(src[s + 9]));
+	uvec4 j = uvec4(src[s + 10] & 0xFFFFu, src[s + 10] >> 16, src[s + 11] & 0xFFFFu, src[s + 11] >> 16) + jointFirst;
+
+	// ウェイトの合計が 0 の頂点は動かさない (データの誤り)
+	float sum = weights.x + weights.y + weights.z + weights.w;
+	mat4 m = mat4(1.0);
+	if (sum > 0.0) {
+		m = weights.x * joints[j.x] + weights.y * joints[j.y] + weights.z * joints[j.z] + weights.w * joints[j.w];
+	}
+
+	position = (m * vec4(position, 1.0)).xyz;
+	// 法線は行列の 3x3 で回す (joint の拡大縮小が一様でなければ少しずれる)
+	normal = mat3(m) * normal;
+	float len = length(normal);
+	if (len > 0.0) {
+		normal /= len;
+	}
+
+	uint d = (dstFirst + i) * 8;
+	dst[d] = position.x;
+	dst[d + 1] = position.y;
+	dst[d + 2] = position.z;
+	dst[d + 3] = normal.x;
+	dst[d + 4] = normal.y;
+	dst[d + 5] = normal.z;
+}

@@ -176,6 +176,11 @@
       <Message>Compiling shader %(Filename)%(Extension)</Message>
       <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
     </CustomBuild>
+    <CustomBuild Include="res\skin.comp">
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" --target-env=vulkan1.1 "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
+      <Message>Compiling shader %(Filename)%(Extension)</Message>
+      <Outputs>$(IntDir)%(Filename)%(Extension).spv</Outputs>
+    </CustomBuild>
     <CustomBuild Include="res\scene.frag">
       <Command>"$(VULKAN_SDK)\Bin\glslc.exe" --target-env=vulkan1.1 "%(FullPath)" -o "$(IntDir)%(Filename)%(Extension).spv"</Command>
       <Message>Compiling shader %(Filename)%(Extension)</Message>

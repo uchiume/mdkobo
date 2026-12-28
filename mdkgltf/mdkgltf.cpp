@@ -234,6 +234,8 @@ struct CMDKglTF::MDKglTFData
         std::vector<float> positions;
         std::vector<float> normals;
         std::vector<float> texCoords;
+        std::vector<unsigned short> joints;     // JOINTS_0 (4 * 頂点数。なければ空)
+        std::vector<float> weights;             // WEIGHTS_0 (4 * 頂点数。なければ空)
         MDKglTFVertexData view;                 // 呼び出し側に返す形
     };
 
@@ -272,6 +274,16 @@ struct CMDKglTF::MDKglTFData
 
     std::vector<Node> nodes;
     std::vector<int> rootNodes;                 // シーンのルートノード
+
+    struct Skin
+    {
+        std::string name;
+        std::vector<int> joints;                // joint のノードのインデックス (使えない skin は空)
+        std::vector<float> inverseBindMatrices; // 16 * joint の数
+        MDKglTFSkin view;                       // 呼び出し側に返す形
+    };
+
+    std::vector<Skin> skins;
 
     struct Image
     {
@@ -315,6 +327,7 @@ struct CMDKglTF::MDKglTFData
 
     void ReadNodes(const Document& document);
     void ReadRootNodes(const Document& document);
+    void ReadSkins(const Document& document, const GLTFResourceReader& reader);
     void ComputeWorldMatrices();
     void ReadAnimations(const Document& document, const GLTFResourceReader& reader);
     void ReadTextures(const Document& document);
@@ -417,9 +430,10 @@ namespace
         return true;
     }
 
-    // Draco の属性を float の配列にする (正規化された整数は 0～1 / -1～1 になる)。
+    // Draco の属性を T (float なら正規化された整数は 0～1 / -1～1 になる) の配列にする。
     // Draco に含まれない属性は空のままにする
-    void ReadDracoAttribute(const draco::Mesh& mesh, const DracoPrimitive& draco, const char* pszName, int nComponents, std::vector<float>& values)
+    template<typename T>
+    void ReadDracoAttribute(const draco::Mesh& mesh, const DracoPrimitive& draco, const char* pszName, int nComponents, std::vector<T>& values)
     {
         values.clear();
         auto it = draco.attributes.find(pszName);
@@ -437,17 +451,19 @@ namespace
         values.resize((size_t)mesh.num_points() * nComponents);
         for (draco::PointIndex i(0); i < mesh.num_points(); ++i)
         {
-            if (!pAttribute->ConvertValue<float>(pAttribute->mapped_index(i), (int8_t)nComponents, &values[(size_t)i.value() * nComponents]))
+            if (!pAttribute->ConvertValue<T>(pAttribute->mapped_index(i), (int8_t)nComponents, &values[(size_t)i.value() * nComponents]))
             {
                 throw GLTFException(std::string("KHR_draco_mesh_compression: cannot convert attribute ") + pszName);
             }
         }
     }
 
-    // KHR_draco_mesh_compression の bufferView を展開して、頂点 (POSITION, NORMAL, TEXCOORD_0) と三角形リストのインデックスを取り出す。
+    // KHR_draco_mesh_compression の bufferView を展開して、頂点 (POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0) と
+    // 三角形リストのインデックスを取り出す。
     // 頂点の順番は Draco が決めるので、元の accessor の順番とは限らない (インデックスはこの頂点を指す)
     void DecodeDracoPrimitive(const Document& document, const GLTFResourceReader& reader, const DracoPrimitive& draco,
-        std::vector<float>& positions, std::vector<float>& normals, std::vector<float>& texCoords, std::vector<unsigned int>& indices)
+        std::vector<float>& positions, std::vector<float>& normals, std::vector<float>& texCoords,
+        std::vector<unsigned short>& joints, std::vector<float>& weights, std::vector<unsigned int>& indices)
     {
         std::vector<uint8_t> data = reader.ReadBinaryData<uint8_t>(document, document.bufferViews.Get(draco.bufferViewId));
 
@@ -468,6 +484,8 @@ namespace
         }
         ReadDracoAttribute(*mesh, draco, ACCESSOR_NORMAL, 3, normals);
         ReadDracoAttribute(*mesh, draco, ACCESSOR_TEXCOORD_0, 2, texCoords);
+        ReadDracoAttribute(*mesh, draco, ACCESSOR_JOINTS_0, 4, joints);
+        ReadDracoAttribute(*mesh, draco, ACCESSOR_WEIGHTS_0, 4, weights);
 
         // 点群なら面がないので、インデックスは空になる
         indices.resize((size_t)mesh->num_faces() * 3);
@@ -490,6 +508,49 @@ namespace
             return -1;
         }
         return (int)container.GetIndex(id);
+    }
+
+    // JOINTS_0 を読む (unsigned byte か unsigned short の VEC4)。読めなければ空にする
+    std::vector<unsigned short> ReadJoints(const Document& document, const GLTFResourceReader& reader, const Accessor& accessor)
+    {
+        std::vector<unsigned short> joints;
+        if (accessor.type != TYPE_VEC4)
+        {
+            return joints;
+        }
+        try
+        {
+            if (accessor.componentType == COMPONENT_UNSIGNED_BYTE)
+            {
+                std::vector<uint8_t> values = reader.ReadBinaryData<uint8_t>(document, accessor);
+                joints.assign(values.begin(), values.end());
+            }
+            else if (accessor.componentType == COMPONENT_UNSIGNED_SHORT)
+            {
+                std::vector<uint16_t> values = reader.ReadBinaryData<uint16_t>(document, accessor);
+                joints.assign(values.begin(), values.end());
+            }
+        } catch (const GLTFException&) {
+            joints.clear();
+        }
+        return joints;
+    }
+
+    // WEIGHTS_0 を読む (float か、正規化された unsigned byte / unsigned short の VEC4)。読めなければ空にする
+    std::vector<float> ReadWeights(const Document& document, const GLTFResourceReader& reader, const Accessor& accessor)
+    {
+        std::vector<float> weights;
+        if (accessor.type != TYPE_VEC4)
+        {
+            return weights;
+        }
+        try
+        {
+            weights = reader.ReadFloatData(document, accessor);
+        } catch (const GLTFException&) {
+            weights.clear();
+        }
+        return weights;
     }
 
     // glTF の animation の path。知らないものは false
@@ -1014,8 +1075,8 @@ void CMDKglTF::MDKglTFData::ReadMaterials(const Document& document)
 // ReadMeshes で同じデータを 2 回読まないための表
 struct CMDKglTF::MDKglTFData::PrimitiveCache
 {
-    // POSITION, NORMAL, TEXCOORD_0 の accessor ID の組み合わせ -> vertexData のインデックス
-    std::map<std::tuple<std::string, std::string, std::string>, int> vertexDataMap;
+    // POSITION, NORMAL, TEXCOORD_0, JOINTS_0, WEIGHTS_0 の accessor ID の組み合わせ -> vertexData のインデックス
+    std::map<std::tuple<std::string, std::string, std::string, std::string, std::string>, int> vertexDataMap;
     // indices の accessor ID (なければ POSITION の accessor ID), モード -> indexData のインデックス
     std::map<std::tuple<std::string, std::string, int>, int> indexDataMap;
     // KHR_draco_mesh_compression の bufferView ID -> vertexData と indexData のインデックス
@@ -1069,7 +1130,8 @@ bool CMDKglTF::MDKglTFData::ReadDracoPrimitive(const Document& document, const G
 
     VertexData vertex;
     std::vector<unsigned int> indices;
-    DecodeDracoPrimitive(document, reader, draco, vertex.positions, vertex.normals, vertex.texCoords, indices);
+    DecodeDracoPrimitive(document, reader, draco, vertex.positions, vertex.normals, vertex.texCoords,
+        vertex.joints, vertex.weights, indices);
 
     data.nVertexData = (int)vertexData.size();
     vertexData.push_back(std::move(vertex));
@@ -1094,8 +1156,16 @@ void CMDKglTF::MDKglTFData::ReadAccessorPrimitive(const Document& document, cons
     std::string texCoordId;
     primitive.TryGetAttributeAccessorId(ACCESSOR_NORMAL, normalId);
     primitive.TryGetAttributeAccessorId(ACCESSOR_TEXCOORD_0, texCoordId);
+    // スキンは JOINTS_0 と WEIGHTS_0 の両方があるときだけ読む
+    std::string jointsId;
+    std::string weightsId;
+    if (!primitive.TryGetAttributeAccessorId(ACCESSOR_JOINTS_0, jointsId) || !primitive.TryGetAttributeAccessorId(ACCESSOR_WEIGHTS_0, weightsId))
+    {
+        jointsId.clear();
+        weightsId.clear();
+    }
 
-    auto key = std::make_tuple(positionId, normalId, texCoordId);
+    auto key = std::make_tuple(positionId, normalId, texCoordId, jointsId, weightsId);
     auto it = cache.vertexDataMap.find(key);
     if (it != cache.vertexDataMap.end())
     {
@@ -1113,6 +1183,11 @@ void CMDKglTF::MDKglTFData::ReadAccessorPrimitive(const Document& document, cons
         if (!texCoordId.empty())
         {
             vertex.texCoords = MeshPrimitiveUtils::GetTexCoords(document, reader, document.accessors.Get(texCoordId));
+        }
+        if (!jointsId.empty())
+        {
+            vertex.joints = ReadJoints(document, reader, document.accessors.Get(jointsId));
+            vertex.weights = ReadWeights(document, reader, document.accessors.Get(weightsId));
         }
         data.nVertexData = (int)vertexData.size();
         vertexData.push_back(std::move(vertex));
@@ -1146,10 +1221,20 @@ void CMDKglTF::MDKglTFData::SetMeshViews()
 {
     for (VertexData& vertex : vertexData)
     {
-        vertex.view.nVertexCount = (unsigned int)(vertex.positions.size() / 3);
+        // JOINTS_0 と WEIGHTS_0 は、両方が頂点の数だけあるときだけ使う
+        const size_t nVertexCount = vertex.positions.size() / 3;
+        if (vertex.joints.size() != nVertexCount * 4 || vertex.weights.size() != nVertexCount * 4)
+        {
+            vertex.joints.clear();
+            vertex.weights.clear();
+        }
+
+        vertex.view.nVertexCount = (unsigned int)nVertexCount;
         vertex.view.pPositions = vertex.positions.empty() ? NULL : vertex.positions.data();
         vertex.view.pNormals = vertex.normals.empty() ? NULL : vertex.normals.data();
         vertex.view.pTexCoords = vertex.texCoords.empty() ? NULL : vertex.texCoords.data();
+        vertex.view.pJoints = vertex.joints.empty() ? NULL : vertex.joints.data();
+        vertex.view.pWeights = vertex.weights.empty() ? NULL : vertex.weights.data();
     }
     for (Mesh& mesh : meshes)
     {
@@ -1164,6 +1249,8 @@ void CMDKglTF::MDKglTFData::SetMeshViews()
             view.pPositions = vertex.pPositions;
             view.pNormals = vertex.pNormals;
             view.pTexCoords = vertex.pTexCoords;
+            view.pJoints = vertex.pJoints;
+            view.pWeights = vertex.pWeights;
             view.nIndexCount = 0;
             view.pIndices = NULL;
             view.nIndexData = -1;
@@ -1192,6 +1279,7 @@ void CMDKglTF::MDKglTFData::ReadNodes(const Document& document)
 
         view.nParent = -1;
         view.nMesh = GetIndexFromId(document.meshes, src.meshId);
+        view.nSkin = (view.nMesh >= 0) ? GetIndexFromId(document.skins, src.skinId) : -1;   // skin はメッシュのあるノードだけ
         view.translation[0] = src.translation.x;
         view.translation[1] = src.translation.y;
         view.translation[2] = src.translation.z;
@@ -1298,6 +1386,72 @@ void CMDKglTF::MDKglTFData::ReadRootNodes(const Document& document)
                 rootNodes.push_back((int)i);
             }
         }
+    }
+}
+
+// skin を読む。joint のノードがない、inverseBindMatrices の数が足りないなど、使えない skin は joint を 0 個にする
+void CMDKglTF::MDKglTFData::ReadSkins(const Document& document, const GLTFResourceReader& reader)
+{
+    static const float IDENTITY[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+
+    skins.resize(document.skins.Size());
+    for (size_t i = 0; i < document.skins.Size(); i++)
+    {
+        const Microsoft::glTF::Skin& src = document.skins[i];
+        Skin& dst = skins[i];
+        dst.name = src.name;
+        dst.view.nSkeleton = GetIndexFromId(document.nodes, src.skeletonId);
+
+        bool bValid = !src.jointIds.empty();
+        for (const std::string& jointId : src.jointIds)
+        {
+            int nJoint = GetIndexFromId(document.nodes, jointId);
+            if (nJoint < 0)
+            {
+                bValid = false;
+                break;
+            }
+            dst.joints.push_back(nJoint);
+        }
+
+        if (bValid)
+        {
+            const size_t nJointCount = dst.joints.size();
+            if (src.inverseBindMatricesAccessorId.empty())
+            {
+                // なければ単位行列 (joint のノードがバインド時の姿勢でモデルの原点にある)
+                for (size_t j = 0; j < nJointCount; j++)
+                {
+                    dst.inverseBindMatrices.insert(dst.inverseBindMatrices.end(), IDENTITY, IDENTITY + 16);
+                }
+            }
+            else
+            {
+                // float の MAT4 で、joint の数以上あること
+                try
+                {
+                    const Accessor& accessor = document.accessors.Get(src.inverseBindMatricesAccessorId);
+                    if (accessor.type == TYPE_MAT4 && accessor.count >= nJointCount)
+                    {
+                        dst.inverseBindMatrices = reader.ReadBinaryData<float>(document, accessor);
+                    }
+                } catch (const std::exception&) {
+                    dst.inverseBindMatrices.clear();
+                }
+                bValid = dst.inverseBindMatrices.size() >= nJointCount * 16;
+                dst.inverseBindMatrices.resize(bValid ? nJointCount * 16 : 0);
+            }
+        }
+        if (!bValid)
+        {
+            dst.joints.clear();
+            dst.inverseBindMatrices.clear();
+        }
+
+        dst.view.pszName = dst.name.c_str();
+        dst.view.nJointCount = (unsigned int)dst.joints.size();
+        dst.view.pJoints = dst.joints.empty() ? NULL : dst.joints.data();
+        dst.view.pInverseBindMatrices = dst.inverseBindMatrices.empty() ? NULL : dst.inverseBindMatrices.data();
     }
 }
 
@@ -1701,6 +1855,7 @@ bool CMDKglTF::LoadModel(std::unique_ptr<IStreamReader> streamReader, const fs::
         pData->ReadMeshes(document, *resourceReader);
         pData->ReadNodes(document);
         pData->ReadRootNodes(document);
+        pData->ReadSkins(document, *resourceReader);
         pData->ComputeWorldMatrices();
         pData->ReadAnimations(document, *resourceReader);  // ノードの後に読む
         pData->ReadTextures(document);
@@ -1828,6 +1983,22 @@ bool CMDKglTF::GetImage(int nIndex, MDKglTFImage* pImage) const
     }
 
     *pImage = m_pData->images[nIndex].view;
+    return true;
+}
+
+int CMDKglTF::GetSkinCount() const
+{
+    return (m_pData != NULL) ? (int)m_pData->skins.size() : 0;
+}
+
+bool CMDKglTF::GetSkin(int nIndex, MDKglTFSkin* pSkin) const
+{
+    if (pSkin == NULL || nIndex < 0 || nIndex >= GetSkinCount())
+    {
+        return false;
+    }
+
+    *pSkin = m_pData->skins[nIndex].view;
     return true;
 }
 

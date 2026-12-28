@@ -52,6 +52,9 @@
     <CustomBuild Include="res\depthreduce.comp">
       <Filter>リソース ファイル</Filter>
     </CustomBuild>
+    <CustomBuild Include="res\skin.comp">
+      <Filter>リソース ファイル</Filter>
+    </CustomBuild>
     <CustomBuild Include="res\scene.frag">
       <Filter>リソース ファイル</Filter>
     </CustomBuild>

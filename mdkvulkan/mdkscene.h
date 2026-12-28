@@ -9,6 +9,8 @@
 #include <vector>
 #include <map>
 
+struct MDKglTFVertexData;	// mdkgltf.h
+
 // CMDKVulkan が作成した Vulkan のオブジェクトと、デバイスで使える機能
 struct MDKVulkanContext
 {
@@ -75,6 +77,29 @@ struct MDKDrawItem
 	int nAnimatedNode;
 	glm::vec3 vLocalMin;
 	glm::vec3 vLocalMax;
+	// スキン : スキン付きの形状 (CMDKScene::m_skinShapes のインデックス)。スキンがなければ -1。
+	// スキン付きの物体は skin.comp が動かした頂点 (glTF のモデル座標) を描くので、Model はシーンの配置だけ
+	int nSkinShape;
+};
+
+// スキン付きの形状 1 つ (glTF の頂点データと skin の組み合わせ)。ポーズが変わると skin.comp がこの頂点を動かして、
+// 頂点バッファのスキン用の部分に書く。同じ組み合わせの primitive は、インデックスが違っても同じ頂点を使う
+struct MDKSkinShape
+{
+	int nVertexData;					// glTF の頂点データ
+	int nSkin;							// glTF の skin
+	int32_t nBaseVertexOffset;			// 頂点バッファの中の、元の頂点 (UV をスキン用の部分にコピーする)
+	uint32_t nSourceFirst;				// skin.comp が読む元の頂点 (m_skinSourceBuffer) の最初の頂点
+	uint32_t nDestFirst;				// 頂点バッファのスキン用の部分の中の、最初の頂点
+	uint32_t nVertexCount;
+	// joint ごとに、その joint で動く頂点に inverseBindMatrix を掛けた範囲 (AABB)。動かす頂点がなければ min > max。
+	// joint のワールド行列でこの範囲を動かして合わせれば、どのポーズでも頂点がその中に入る (カリング用)。
+	// joint の数より 1 つ多く、最後はウェイトのない (動かない) 頂点の範囲
+	std::vector<glm::vec3> jointMin;
+	std::vector<glm::vec3> jointMax;
+	glm::vec4 Sphere;					// 今のポーズの境界球 (ワールド座標)
+	glm::vec3 vWorldMin;				// 今のポーズの範囲 (ワールド座標の AABB)
+	glm::vec3 vWorldMax;
 };
 
 // 読み込んだモデル 1 つ分
@@ -112,6 +137,7 @@ struct MDKAnimatedObject
 	glm::vec3 vLocalMin;				// 形状の範囲 (モデル座標の AABB)
 	glm::vec3 vLocalMax;
 	bool bTransparent;					// 半透明 (並べ替えの位置 MDKTransparentDraw::center も更新する)
+	int nSkinShape;						// スキン付きの形状 (なければ -1)。M はシーンの配置のままで、境界球は形状のもの
 };
 
 // GPU の物体データ (GPUObject) の先頭の部分。アニメーションで変わる M と Sphere を、間の BaseColor ごと送る
@@ -245,6 +271,25 @@ private:
 	MDKBuffer m_animationStaging;				// m_animatedTransforms を GPU に送るためのバッファ (メインメモリ)
 	void* m_pAnimationStaging;					// m_animationStaging をマップしたアドレス
 	bool m_bAnimationChanged;					// UpdateAnimation で変わり、まだ GPU に送っていない
+
+	// スキン (コマンドラインで指定した glTF のもの)
+	std::vector<MDKSkinShape> m_skinShapes;
+	std::vector<uint32_t> m_skinJointFirst;		// glTF の skin -> m_jointMatrices の中の joint 0 の位置 (使えない skin は UINT32_MAX)
+	std::vector<glm::mat4> m_jointMatrices;		// joint のワールド行列 * inverseBindMatrix (skin.comp が使う。glTF のモデル座標)
+	std::vector<glm::mat4> m_jointWorlds;		// シーンの配置 * joint のワールド行列 (境界球の計算に使う)
+	std::vector<uint32_t> m_skinSource;			// skin.comp が読む元の頂点 (1 頂点 12 ワード)。GPU に転送したら捨てる
+	uint32_t m_nSkinDestVertex;					// 頂点バッファの中の、スキン用の部分の最初の頂点
+	uint32_t m_nSkinDestCount;					// スキン用の部分の頂点の数
+	MDKBuffer m_skinSourceBuffer;
+	MDKBuffer m_jointBuffer;					// m_jointMatrices (メインメモリ。マップしたまま、BeginFrame で書く)
+	void* m_pJointBuffer;
+	bool m_bSkinChanged;						// joint 行列が変わり、まだ skin.comp で頂点を動かしていない
+	VkDescriptorSetLayout m_skinSetLayout;
+	VkPipelineLayout m_skinPipelineLayout;
+	VkPipeline m_skinPipeline;
+	VkDescriptorPool m_skinPool;
+	VkDescriptorSet m_skinSet;
+
 	uint32_t m_nDrawCount;						// 1 パスの間接描画コマンドの数
 	VkDeviceSize m_nHostBufferBytes;			// VRAM に入らず、メインメモリに置いたバッファの大きさ
 	bool m_bOcclusion;
@@ -276,7 +321,12 @@ private:
 
 	bool CreateTexture(VkFormat format, uint32_t nWidth, uint32_t nHeight, uint32_t nMipCount, const void* pData, VkDeviceSize nDataSize, uint32_t* pnTexture);
 	bool LoadglTFModel(MDKModel* pModel);
+	int AddSkinShape(const MDKglTFVertexData& vertex, int nVertexData, int nSkin, int32_t nBaseVertexOffset);
+	void UpdateSkinMatrices();
+	void UpdateSkinBounds(MDKSkinShape& shape) const;
 	bool BuildGPUScene();
+	bool CreateSkinning();
+	void Skin(VkCommandBuffer commandBuffer);
 	bool CreateLightBuffer();
 	bool CreateComputePipelines();
 	bool CreateComputePipeline(int nResID, VkPipelineLayout layout, VkPipeline* pPipeline);

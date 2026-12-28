@@ -62,6 +62,8 @@ IDR_CULL_CSHADER        RCDATA                  "cull.comp.spv"
 
 IDR_DEPTHREDUCE_CSHADER RCDATA                  "depthreduce.comp.spv"
 
+IDR_SKIN_CSHADER        RCDATA                  "skin.comp.spv"
+
 
 /////////////////////////////////////////////////////////////////////////////
 //

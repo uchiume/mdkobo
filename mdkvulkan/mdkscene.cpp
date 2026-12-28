@@ -99,6 +99,18 @@ static const MDKLight DEFAULT_LIGHT = { MDK_LIGHT_DIRECTIONAL, { 1, 1, 1 }, 1.0f
 static const glm::vec4 AMBIENT_COLOR(0.2f, 0.2f, 0.2f, 0.0f);
 static const uint32_t CULL_GROUP_SIZE = 64;			// cull.comp の local_size_x
 static const uint32_t REDUCE_GROUP_SIZE = 16;		// depthreduce.comp の local_size_x, y
+static const uint32_t SKIN_GROUP_SIZE = 64;			// skin.comp の local_size_x
+static const uint32_t SKIN_SOURCE_WORDS = 12;		// skin.comp の元の頂点 1 つのワード数
+static const uint32_t VERTEX_FLOATS = 8;			// 頂点バッファの 1 頂点の float の数 (位置(3), 法線(3), UV(2))
+
+// skin.comp の push constant と同じ並び
+struct SkinParams
+{
+	uint32_t srcFirst;
+	uint32_t dstFirst;
+	uint32_t vertexCount;
+	uint32_t jointFirst;
+};
 
 // 射影行列 (GetHMDMatrixProjectionEye と同じ frustumRH_ZO の Y 反転) から、視錐台の辺の傾きと near, far を求める。
 // 視点座標 (前方が -z) で、距離 d (= -z) の位置での x/d, y/d の範囲 [xMin, xMax], [yMin, yMax]
@@ -266,6 +278,17 @@ CMDKScene::CMDKScene()
 	, m_animationStaging({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_pAnimationStaging(NULL)
 	, m_bAnimationChanged(false)
+	, m_nSkinDestVertex(0)
+	, m_nSkinDestCount(0)
+	, m_skinSourceBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
+	, m_jointBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
+	, m_pJointBuffer(NULL)
+	, m_bSkinChanged(false)
+	, m_skinSetLayout(VK_NULL_HANDLE)
+	, m_skinPipelineLayout(VK_NULL_HANDLE)
+	, m_skinPipeline(VK_NULL_HANDLE)
+	, m_skinPool(VK_NULL_HANDLE)
+	, m_skinSet(VK_NULL_HANDLE)
 	, m_nDrawCount(0)
 	, m_nHostBufferBytes(0)
 	// オクルージョンカリングは VK_EXT_sampler_filter_minmax があるときだけ ON にする (Init で決める)
@@ -984,6 +1007,25 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 		return nResult;
 	};
 
+	// スキン : 使える skin ごとに joint 行列の位置を決め、読み込んだときのポーズの joint 行列を求めておく。
+	// スキン付きの形状は、ノードをたどってスキン付きの primitive が見つかったときに作る
+	// (CMDKglTF は最後に読んだ 1 つだけを持っているので、スキンは最後に読んだモデルのもの)
+	m_skinShapes.clear();
+	m_skinJointFirst.clear();
+	m_skinSource.clear();
+	uint32_t nJointTotal = 0;
+	for (int s = 0; s < pglTF->GetSkinCount(); s++)
+	{
+		MDKglTFSkin skin;
+		bool bValid = pglTF->GetSkin(s, &skin) && skin.nJointCount > 0;
+		m_skinJointFirst.push_back(bValid ? nJointTotal : UINT32_MAX);
+		nJointTotal += bValid ? skin.nJointCount : 0;
+	}
+	m_jointMatrices.assign(nJointTotal, glm::mat4(1.0f));
+	m_jointWorlds.assign(nJointTotal, glm::mat4(1.0f));
+	UpdateSkinMatrices();
+	std::map<std::pair<int, int>, int> skinShapeIndex;		// (頂点データ, skin) -> m_skinShapes のインデックス (使えなければ -1)
+
 	// アニメーションで動く可能性のあるノード : どれかのアニメーションが動かすノードと、その子孫 (MSFT_lod の LOD ノードも)
 	std::vector<bool> animated(pglTF->GetNodeCount(), false);
 	{
@@ -1115,15 +1157,48 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 					item.nTexture = getTexture(material.nBaseColorTexture);
 				}
 			}
+			// スキン付きの primitive は、skin.comp が動かした頂点 (glTF のモデル座標) を描く。
+			// glTF の決まりどおり、メッシュのノードの変換は使わない (joint の変換だけで位置が決まる)
+			int nSkinShape = -1;
+			if (node.nSkin >= 0 && node.nSkin < (int)m_skinJointFirst.size() && m_skinJointFirst[node.nSkin] != UINT32_MAX
+				&& primitive.pJoints != NULL && primitive.pWeights != NULL)
+			{
+				std::pair<int, int> key(primitive.nVertexData, node.nSkin);
+				auto itShape = skinShapeIndex.find(key);
+				if (itShape != skinShapeIndex.end())
+				{
+					nSkinShape = itShape->second;
+				}
+				else
+				{
+					nSkinShape = AddSkinShape(vertexData[primitive.nVertexData], primitive.nVertexData, node.nSkin, vertexOffset[primitive.nVertexData]);
+					skinShapeIndex[key] = nSkinShape;
+				}
+			}
+			item.nSkinShape = nSkinShape;
+
 			glm::vec3 wMin, wMax;
-			item.Sphere = ComputeSphere(info.vMin, info.vMax, item.Model, &wMin, &wMax);
+			if (nSkinShape >= 0)
+			{
+				// 境界球は頂点データ全体の、今のポーズの範囲 (この primitive が使う頂点だけより大きいことがある)
+				const MDKSkinShape& shape = m_skinShapes[nSkinShape];
+				item.Model = m_World;
+				item.Sphere = shape.Sphere;
+				wMin = shape.vWorldMin;
+				wMax = shape.vWorldMax;
+			}
+			else
+			{
+				item.Sphere = ComputeSphere(info.vMin, info.vMax, item.Model, &wMin, &wMax);
+			}
 			if (entry.nLodLevel == 0)
 			{
 				modelMin = glm::min(modelMin, wMin);
 				modelMax = glm::max(modelMax, wMax);
 			}
 			item.LodSphere = item.Sphere;
-			item.nAnimatedNode = animated[nNode] ? nNode : -1;
+			// スキン付きの物体は、joint が動けば境界球が変わるので、動く物体として扱う
+			item.nAnimatedNode = (animated[nNode] || nSkinShape >= 0) ? nNode : -1;
 			item.vLocalMin = info.vMin;
 			item.vLocalMax = info.vMax;
 			item.Lod = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
@@ -1200,6 +1275,131 @@ bool CMDKScene::LoadglTFModel(MDKModel* pModel)
 	return true;
 }
 
+// 頂点データ nVertexData を skin nSkin で動かす形状を m_skinShapes に追加する。
+// skin.comp が読む元の頂点を m_skinSource に追加し、joint ごとの範囲を求める。
+// ウェイトのある joint の番号が skin の joint の数を超える頂点があれば、スキンを使わない (-1 を返す)
+int CMDKScene::AddSkinShape(const MDKglTFVertexData& vertex, int nVertexData, int nSkin, int32_t nBaseVertexOffset)
+{
+	MDKglTFSkin skin;
+	if (vertex.pJoints == NULL || vertex.pWeights == NULL || !CMDKglTF::GetInstance()->GetSkin(nSkin, &skin) || skin.nJointCount == 0)
+	{
+		return -1;
+	}
+	for (size_t k = 0; k < (size_t)vertex.nVertexCount * 4; k++)
+	{
+		if (vertex.pWeights[k] != 0.0f && vertex.pJoints[k] >= skin.nJointCount)
+		{
+			return -1;
+		}
+	}
+
+	MDKSkinShape shape;
+	shape.nVertexData = nVertexData;
+	shape.nSkin = nSkin;
+	shape.nBaseVertexOffset = nBaseVertexOffset;
+	shape.nSourceFirst = (uint32_t)(m_skinSource.size() / SKIN_SOURCE_WORDS);
+	shape.nDestFirst = m_skinShapes.empty() ? 0 : m_skinShapes.back().nDestFirst + m_skinShapes.back().nVertexCount;
+	shape.nVertexCount = vertex.nVertexCount;
+	// 最後の 1 つは、ウェイトのない (skin.comp が動かさない) 頂点の範囲
+	shape.jointMin.assign(skin.nJointCount + 1, glm::vec3(FLT_MAX));
+	shape.jointMax.assign(skin.nJointCount + 1, glm::vec3(-FLT_MAX));
+
+	size_t nStart = m_skinSource.size();
+	m_skinSource.resize(nStart + (size_t)vertex.nVertexCount * SKIN_SOURCE_WORDS, 0);
+	for (unsigned int v = 0; v < vertex.nVertexCount; v++)
+	{
+		uint32_t* pDst = &m_skinSource[nStart + (size_t)v * SKIN_SOURCE_WORDS];
+		const glm::vec3 position = glm::make_vec3(&vertex.pPositions[v * 3]);
+		memcpy(pDst, &vertex.pPositions[v * 3], sizeof(float) * 3);
+		if (vertex.pNormals != NULL)
+		{
+			memcpy(pDst + 3, &vertex.pNormals[v * 3], sizeof(float) * 3);
+		}
+		memcpy(pDst + 6, &vertex.pWeights[v * 4], sizeof(float) * 4);
+
+		// ウェイトが 0 の joint の番号は使わないので 0 にする (skin の joint の数を超えていてもよいように)
+		uint32_t joints[4];
+		float fSum = 0.0f;
+		for (int c = 0; c < 4; c++)
+		{
+			const float w = vertex.pWeights[v * 4 + c];
+			joints[c] = (w != 0.0f) ? vertex.pJoints[v * 4 + c] : 0;
+			fSum += w;
+			if (w > 0.0f)
+			{
+				glm::vec3 p = glm::vec3(glm::make_mat4(&skin.pInverseBindMatrices[joints[c] * 16]) * glm::vec4(position, 1.0f));
+				shape.jointMin[joints[c]] = glm::min(shape.jointMin[joints[c]], p);
+				shape.jointMax[joints[c]] = glm::max(shape.jointMax[joints[c]], p);
+			}
+		}
+		pDst[10] = joints[0] | (joints[1] << 16);
+		pDst[11] = joints[2] | (joints[3] << 16);
+		if (fSum <= 0.0f)
+		{
+			shape.jointMin[skin.nJointCount] = glm::min(shape.jointMin[skin.nJointCount], position);
+			shape.jointMax[skin.nJointCount] = glm::max(shape.jointMax[skin.nJointCount], position);
+		}
+	}
+
+	UpdateSkinBounds(shape);
+	m_skinShapes.push_back(shape);
+	return (int)m_skinShapes.size() - 1;
+}
+
+// CMDKglTF のノードの今のワールド行列から、全 skin の joint 行列を求める
+void CMDKScene::UpdateSkinMatrices()
+{
+	CMDKglTF* pglTF = CMDKglTF::GetInstance();
+	for (int s = 0; s < (int)m_skinJointFirst.size(); s++)
+	{
+		const uint32_t nFirst = m_skinJointFirst[s];
+		MDKglTFSkin skin;
+		if (nFirst == UINT32_MAX || !pglTF->GetSkin(s, &skin))
+		{
+			continue;
+		}
+		for (unsigned int j = 0; j < skin.nJointCount; j++)
+		{
+			glm::mat4 World(1.0f);
+			MDKglTFNode node;
+			if (pglTF->GetNode(skin.pJoints[j], &node))
+			{
+				World = glm::make_mat4(node.worldMatrix);
+			}
+			m_jointMatrices[nFirst + j] = World * glm::make_mat4(&skin.pInverseBindMatrices[j * 16]);
+			m_jointWorlds[nFirst + j] = m_World * World;
+		}
+	}
+}
+
+// 今の joint のワールド行列 (m_jointWorlds) で、スキン付きの形状の範囲と境界球を求める。
+// 頂点は joint 行列で動かした位置の重み付きの平均なので、joint ごとの範囲を動かした範囲を合わせたものの中に入る
+void CMDKScene::UpdateSkinBounds(MDKSkinShape& shape) const
+{
+	const uint32_t nFirst = m_skinJointFirst[shape.nSkin];
+	const size_t nJoints = shape.jointMin.size() - 1;
+	glm::vec3 wMin(FLT_MAX), wMax(-FLT_MAX);
+	for (size_t j = 0; j <= nJoints; j++)
+	{
+		if (shape.jointMin[j].x > shape.jointMax[j].x)
+		{
+			continue;	// この joint で動く頂点はない
+		}
+		glm::vec3 jMin, jMax;
+		ComputeSphere(shape.jointMin[j], shape.jointMax[j], (j < nJoints) ? m_jointWorlds[nFirst + j] : m_World, &jMin, &jMax);
+		wMin = glm::min(wMin, jMin);
+		wMax = glm::max(wMax, jMax);
+	}
+	if (wMin.x > wMax.x)
+	{
+		wMin = wMax = glm::vec3(m_World[3]);	// 頂点がない
+	}
+	shape.vWorldMin = wMin;
+	shape.vWorldMax = wMax;
+	glm::vec3 center = (wMin + wMax) * 0.5f;
+	shape.Sphere = glm::vec4(center, glm::length(wMax - center));
+}
+
 // 全モデルの描画単位を GPU の物体データにする。形状 (頂点の開始位置・インデックスの範囲) とテクスチャが同じ物体は
 // 1 つの間接描画コマンドにまとめ、そのインスタンスとして描く。間接描画コマンドはテクスチャの順に並べる。
 // 頂点・インデックス・物体データ・間接描画コマンド・インスタンス・見えていたかのバッファを作る
@@ -1216,6 +1416,39 @@ bool CMDKScene::BuildGPUScene()
 		std::vector<GPUObject> objects;
 		std::vector<const MDKDrawItem*> items;	// objects と同じ並びの、元の描画単位
 	};
+	// スキン : スキン付きの形状は最後に読んだ glTF ファイルのもの。読めていなければ使わない
+	if (!m_models[MDK_MODEL_GLTF].bLoaded)
+	{
+		m_skinShapes.clear();
+		m_skinJointFirst.clear();
+		m_jointMatrices.clear();
+		m_jointWorlds.clear();
+		m_skinSource.clear();
+	}
+	// スキン用の部分 (skin.comp が書く頂点) を頂点バッファの最後に置き、元の頂点をコピーしておく (UV は書き換えない)。
+	// skin.comp は storage buffer として書くので、開始位置を 8 頂点 (256 バイト。minStorageBufferOffsetAlignment の最大値) にそろえる
+	m_nSkinDestVertex = 0;
+	m_nSkinDestCount = 0;
+	if (!m_skinShapes.empty())
+	{
+		const size_t nStart = (m_vertexData.size() / VERTEX_FLOATS + 7) / 8 * 8;
+		m_nSkinDestVertex = (uint32_t)nStart;
+		m_nSkinDestCount = m_skinShapes.back().nDestFirst + m_skinShapes.back().nVertexCount;
+		m_vertexData.resize((nStart + m_nSkinDestCount) * VERTEX_FLOATS, 0.0f);
+		for (const MDKSkinShape& shape : m_skinShapes)
+		{
+			memcpy(&m_vertexData[(nStart + shape.nDestFirst) * VERTEX_FLOATS], &m_vertexData[(size_t)shape.nBaseVertexOffset * VERTEX_FLOATS],
+				sizeof(float) * VERTEX_FLOATS * shape.nVertexCount);
+		}
+		for (MDKDrawItem& item : m_models[MDK_MODEL_GLTF].items)
+		{
+			if (item.nSkinShape >= 0)
+			{
+				item.nVertexOffset = (int32_t)(m_nSkinDestVertex + m_skinShapes[item.nSkinShape].nDestFirst);
+			}
+		}
+	}
+
 	typedef std::tuple<uint32_t, int32_t, uint32_t, uint32_t> GroupKey;
 	std::map<GroupKey, uint32_t> groupIndex;
 	std::vector<DrawGroup> groups;
@@ -1287,7 +1520,7 @@ bool CMDKScene::BuildGPUScene()
 					m_transparentAnimated.resize(groups.size(), -1);
 					m_transparentAnimated[g] = (int)m_animatedObjects.size();
 				}
-				m_animatedObjects.push_back({ (uint32_t)objects.size(), item.nAnimatedNode, item.vLocalMin, item.vLocalMax, group.bTransparent });
+				m_animatedObjects.push_back({ (uint32_t)objects.size(), item.nAnimatedNode, item.vLocalMin, item.vLocalMax, group.bTransparent, item.nSkinShape });
 				m_animatedTransforms.push_back({ object.M, object.BaseColor, object.Sphere });
 			}
 			objects.push_back(object);
@@ -1382,7 +1615,9 @@ bool CMDKScene::BuildGPUScene()
 	}
 
 	// 頂点とインデックス。描画で読む量が多い頂点を先に VRAM に置く (両方は入らなければインデックスがメインメモリになる)
-	if (!CreateGeometryBuffer("vertex", m_vertexData.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, m_vertexData.data(), &m_vertexBuffer))
+	// スキン付きの形状があれば、skin.comp が頂点バッファに書く
+	const VkBufferUsageFlags vertexUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (m_skinShapes.empty() ? 0 : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+	if (!CreateGeometryBuffer("vertex", m_vertexData.size() * sizeof(float), vertexUsage, m_vertexData.data(), &m_vertexBuffer))
 	{
 		return false;
 	}
@@ -1392,6 +1627,11 @@ bool CMDKScene::BuildGPUScene()
 		return false;
 	}
 	std::vector<uint32_t>().swap(m_indexData);
+
+	if (!m_skinShapes.empty() && !CreateSkinning())
+	{
+		return false;
+	}
 
 	// 統計は CPU から読むので、CPU から見えるメモリに置いて、マップしたままにする
 	GPUCullStats stats = {};
@@ -1446,6 +1686,127 @@ bool CMDKScene::CreateLightBuffer()
 	}
 	return CreateDeviceLocalBuffer(lights.size() * sizeof(GPULight), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, lights.data(),
 		&m_lightBuffer.buffer, &m_lightBuffer.memory);
+}
+
+// スキニング (skin.comp) のバッファ、パイプライン、デスクリプタセットを作る。頂点バッファを作った後に呼ぶ
+bool CMDKScene::CreateSkinning()
+{
+	VkDevice device = m_context.device;
+
+	// 元の頂点は変わらないので VRAM に置く。joint 行列はポーズが変わるたびに CPU で書くので、メインメモリに置いてマップしたままにする
+	if (!CreateDeviceLocalBuffer(m_skinSource.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, m_skinSource.data(),
+		&m_skinSourceBuffer.buffer, &m_skinSourceBuffer.memory))
+	{
+		return false;
+	}
+	std::vector<uint32_t>().swap(m_skinSource);		// CPU 側のコピーはもう要らない
+	const VkDeviceSize nJointSize = m_jointMatrices.size() * sizeof(glm::mat4);
+	if (!CreateBuffer(nJointSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			m_jointMatrices.data(), &m_jointBuffer.buffer, &m_jointBuffer.memory)
+		|| vkMapMemory(device, m_jointBuffer.memory, 0, nJointSize, 0, &m_pJointBuffer) != VK_SUCCESS)
+	{
+		m_pJointBuffer = NULL;
+		return false;
+	}
+
+	// skin.comp : 0 元の頂点, 1 joint 行列, 2 頂点バッファのスキン用の部分
+	VkDescriptorSetLayoutBinding bindings[3] = {};
+	for (uint32_t i = 0; i < 3; i++)
+	{
+		bindings[i].binding = i;
+		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[i].descriptorCount = 1;
+		bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo setLayoutInfo = {};
+	setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	setLayoutInfo.bindingCount = 3;
+	setLayoutInfo.pBindings = bindings;
+	if (vkCreateDescriptorSetLayout(device, &setLayoutInfo, NULL, &m_skinSetLayout) != VK_SUCCESS)
+	{
+		return false;
+	}
+	VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SkinParams) };
+	VkPipelineLayoutCreateInfo layoutInfo = {};
+	layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	layoutInfo.setLayoutCount = 1;
+	layoutInfo.pSetLayouts = &m_skinSetLayout;
+	layoutInfo.pushConstantRangeCount = 1;
+	layoutInfo.pPushConstantRanges = &push;
+	if (vkCreatePipelineLayout(device, &layoutInfo, NULL, &m_skinPipelineLayout) != VK_SUCCESS
+		|| !CreateComputePipeline(IDR_SKIN_CSHADER, m_skinPipelineLayout, &m_skinPipeline))
+	{
+		return false;
+	}
+
+	VkDescriptorPoolSize poolSize = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+	VkDescriptorPoolCreateInfo poolInfo = {};
+	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	poolInfo.maxSets = 1;
+	poolInfo.poolSizeCount = 1;
+	poolInfo.pPoolSizes = &poolSize;
+	if (vkCreateDescriptorPool(device, &poolInfo, NULL, &m_skinPool) != VK_SUCCESS)
+	{
+		return false;
+	}
+	VkDescriptorSetAllocateInfo allocInfo = {};
+	allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	allocInfo.descriptorPool = m_skinPool;
+	allocInfo.descriptorSetCount = 1;
+	allocInfo.pSetLayouts = &m_skinSetLayout;
+	if (vkAllocateDescriptorSets(device, &allocInfo, &m_skinSet) != VK_SUCCESS)
+	{
+		m_skinSet = VK_NULL_HANDLE;
+		return false;
+	}
+	const VkDeviceSize nVertexSize = VERTEX_FLOATS * sizeof(float);
+	VkDescriptorBufferInfo bufferInfos[3] = {
+		{ m_skinSourceBuffer.buffer, 0, VK_WHOLE_SIZE },
+		{ m_jointBuffer.buffer, 0, VK_WHOLE_SIZE },
+		{ m_vertexBuffer.buffer, m_nSkinDestVertex * nVertexSize, m_nSkinDestCount * nVertexSize },
+	};
+	VkWriteDescriptorSet writes[3] = {};
+	for (uint32_t i = 0; i < 3; i++)
+	{
+		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[i].dstSet = m_skinSet;
+		writes[i].dstBinding = i;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[i].pBufferInfo = &bufferInfos[i];
+	}
+	vkUpdateDescriptorSets(device, 3, writes, 0, NULL);
+
+	m_bSkinChanged = true;	// 最初のフレームで、読み込んだときのポーズにする
+	return true;
+}
+
+// joint 行列が変わっていれば、スキン付きの頂点を skin.comp で動かす (BeginFrame から、フェンスを待った後に呼ぶ)
+void CMDKScene::Skin(VkCommandBuffer commandBuffer)
+{
+	if (!m_bSkinChanged || m_skinSet == VK_NULL_HANDLE || m_pJointBuffer == NULL)
+	{
+		return;
+	}
+	// 前のフレームの GPU の処理は終わっているので、joint 行列のバッファを直接書き換えてよい
+	memcpy(m_pJointBuffer, m_jointMatrices.data(), m_jointMatrices.size() * sizeof(glm::mat4));
+
+	vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_skinPipeline);
+	vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_skinPipelineLayout, 0, 1, &m_skinSet, 0, NULL);
+	for (const MDKSkinShape& shape : m_skinShapes)
+	{
+		SkinParams params = { shape.nSourceFirst, shape.nDestFirst, shape.nVertexCount, m_skinJointFirst[shape.nSkin] };
+		vkCmdPushConstants(commandBuffer, m_skinPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
+		vkCmdDispatch(commandBuffer, (shape.nVertexCount + SKIN_GROUP_SIZE - 1) / SKIN_GROUP_SIZE, 1, 1);
+	}
+
+	// 書いた頂点を、この後の描画で頂点バッファとして読む
+	VkMemoryBarrier barrier = {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+	vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	m_bSkinChanged = false;
 }
 
 bool CMDKScene::LoadBinary(HINSTANCE hInst, int nResID, char** ppBuf, unsigned int* pnSize)
@@ -2222,12 +2583,16 @@ void CMDKScene::BeginFrame(VkCommandBuffer commandBuffer)
 	// 前のフレーム : 見えていたかの書き込み (compute)、深度ピラミッドの読み書き (compute)、
 	//               間接描画コマンドの読み込み、インスタンスの物体番号の読み込み (頂点シェーダー)
 	// 今のフレーム : 統計の 0 クリアと間接描画コマンドのコピー、アニメーションの物体データのコピー (transfer)。
-	// 物体データはカリング (compute) と頂点シェーダーが読む
+	// 物体データはカリング (compute) と頂点シェーダーが読む。
+	// スキンの頂点を skin.comp (compute) が書くので、前のフレームの頂点バッファの読み込み (vertex input) も終わってから
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 	vkCmdPipelineBarrier(commandBuffer,
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
+			| VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+
+	Skin(commandBuffer);
 }
 
 int CMDKScene::GetAnimationCount() const
@@ -2262,9 +2627,27 @@ bool CMDKScene::UpdateAnimation(int nAnimation, double dTime)
 		return false;
 	}
 
+	// スキン : joint 行列と、スキン付きの形状の境界球。頂点は次の BeginFrame で skin.comp が動かす
+	if (!m_skinShapes.empty())
+	{
+		UpdateSkinMatrices();
+		for (MDKSkinShape& shape : m_skinShapes)
+		{
+			UpdateSkinBounds(shape);
+		}
+		m_bSkinChanged = true;
+	}
+
 	for (size_t i = 0; i < m_animatedObjects.size(); i++)
 	{
 		const MDKAnimatedObject& object = m_animatedObjects[i];
+		if (object.nSkinShape >= 0)
+		{
+			// スキン付きの物体の M はシーンの配置のまま
+			m_animatedTransforms[i].M = m_World;
+			m_animatedTransforms[i].Sphere = m_skinShapes[object.nSkinShape].Sphere;
+			continue;
+		}
 		MDKglTFNode node;
 		if (!pglTF->GetNode(object.nNode, &node))
 		{
@@ -2506,6 +2889,30 @@ void CMDKScene::Term()
 	m_transparentAnimated.clear();
 	m_nAnimationCount = 0;
 	m_bAnimationChanged = false;
+	if (m_pJointBuffer != NULL)
+	{
+		vkUnmapMemory(device, m_jointBuffer.memory);
+		m_pJointBuffer = NULL;
+	}
+	DestroyBuffer(&m_jointBuffer);
+	DestroyBuffer(&m_skinSourceBuffer);
+	vkDestroyPipeline(device, m_skinPipeline, NULL);
+	vkDestroyPipelineLayout(device, m_skinPipelineLayout, NULL);
+	vkDestroyDescriptorSetLayout(device, m_skinSetLayout, NULL);
+	vkDestroyDescriptorPool(device, m_skinPool, NULL);	// デスクリプタセットも一緒に破棄される
+	m_skinPipeline = VK_NULL_HANDLE;
+	m_skinPipelineLayout = VK_NULL_HANDLE;
+	m_skinSetLayout = VK_NULL_HANDLE;
+	m_skinPool = VK_NULL_HANDLE;
+	m_skinSet = VK_NULL_HANDLE;
+	m_skinShapes.clear();
+	m_skinJointFirst.clear();
+	m_jointMatrices.clear();
+	m_jointWorlds.clear();
+	m_skinSource.clear();
+	m_nSkinDestVertex = 0;
+	m_nSkinDestCount = 0;
+	m_bSkinChanged = false;
 	m_batches.clear();
 	m_transparentDraws.clear();
 	m_nObjectCount = 0;

@@ -4,7 +4,7 @@ A small Windows viewer that renders 3D models with Win32 and Vulkan.
 
 It shows a textured cube (glTF format) that is embedded in `mdkgltf.dll` as a resource. If you pass a glTF file on the command line, it also shows that model in the same scene. A mode argument hides the built-in cube so that only the glTF model is shown.
 
-This repository also contains [mdkvr](#mdkvr-vr-viewer), a VR viewer built with OpenXR that uses the same Vulkan renderer and glTF loader.
+This repository also contains [mdkvr](#mdkvr-vr-viewer), a VR viewer built with OpenXR, and [MDKApp](#mdkapp-node-tree-viewer), a viewer that shows the node tree of the models next to the 3D view. Both use the same Vulkan renderer and glTF loader.
 
 ## Features
 
@@ -65,6 +65,7 @@ This repository also contains [mdkvr](#mdkvr-vr-viewer), a VR viewer built with 
 | [Draco](https://github.com/google/draco) (1.5.9 tested) | Placed in `thirdparty\draco` next to this repository and built for x64 Debug and Release (see below) |
 | [OpenXR SDK Source](https://github.com/KhronosGroup/OpenXR-SDK-Source) | Needed only for `mdkvr`. Placed in `OpenXR` next to this repository, with the static loader built for x64 Debug and Release (see below) |
 | [CMake](https://cmake.org/) | Needed to build the glTF SDK, Draco, and the OpenXR loader |
+| [C++/WinRT](https://www.nuget.org/packages/Microsoft.Windows.CppWinRT/) NuGet package (3.1.261203.4) | Needed only for `MDKApp`. Listed in `MDKApp\packages.config` and restored into `packages\` next to `mdkobo.sln` (not stored in the repository). Visual Studio restores it when it builds the solution |
 
 ### Directory layout
 
@@ -76,6 +77,8 @@ any-folder\
 │   ├─ mdkobo.sln
 │   ├─ mdkobo\          (the desktop viewer)
 │   ├─ mdkvr\           (the VR viewer)
+│   ├─ MDKApp\          (the viewer with the node tree)
+│   ├─ packages\        (NuGet packages for MDKApp, restored by Visual Studio)
 │   ├─ mdkvulkan\       (the Vulkan renderer DLL)
 │   └─ mdkgltf\         (the glTF loader DLL)
 ├─ OpenXR\
@@ -142,11 +145,12 @@ If the variable is not set, the build stops with the error "The VULKAN_SDK envir
 
 ## Building
 
-Open `mdkobo.sln` in Visual Studio and build the `Debug` or `Release` configuration for the `x64` platform. The solution builds `mdkgltf`, `mdkvulkan`, and then `mdkobo` and `mdkvr`, because `mdkobo` and `mdkvr` depend on `mdkvulkan` and `mdkvulkan` depends on `mdkgltf`.
+Open `mdkobo.sln` in Visual Studio and build the `Debug` or `Release` configuration for the `x64` platform. The solution builds `mdkgltf`, `mdkvulkan`, and then `mdkobo`, `mdkvr`, and `MDKApp`, because they depend on `mdkvulkan` and `mdkvulkan` depends on `mdkgltf`.
 
-To build from the command line:
+To build from the command line, restore the NuGet package for `MDKApp` once, then build:
 
 ```bat
+msbuild mdkobo.sln /t:restore /p:RestorePackagesConfig=true
 msbuild mdkobo.sln /p:Configuration=Release /p:Platform=x64
 ```
 
@@ -156,8 +160,9 @@ The output is written to `x64\Debug\` or `x64\Release\`:
 | --- | --- |
 | `mdkobo.exe` | The desktop viewer |
 | `mdkvr.exe` | The VR viewer (the OpenXR loader is linked statically) |
-| `mdkvulkan.dll` | Vulkan renderer (with the shaders as resources). Keep it in the same folder as `mdkobo.exe` and `mdkvr.exe` |
-| `mdkgltf.dll` | glTF loader (with the built-in cube as resources). Keep it in the same folder as `mdkobo.exe` and `mdkvr.exe` |
+| `MDKApp.exe` | The viewer with the node tree |
+| `mdkvulkan.dll` | Vulkan renderer (with the shaders as resources). Keep it in the same folder as the executables |
+| `mdkgltf.dll` | glTF loader (with the built-in cube as resources). Keep it in the same folder as the executables |
 
 > The x86 (Win32) configurations are not supported.
 
@@ -333,7 +338,7 @@ set VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
 | `mdkobo\mdkobo.cpp` | Entry point (takes the mode and the glTF file names from the command line) and message loop |
 | `mdkobo\mdkview.cpp` / `.h` | `CMDKView`: window, mouse and keyboard controls (camera), frame rate measurement, and the title bar display. It draws through `CMDKVulkan` and does not use Vulkan itself |
 | `mdkobo\mdkobo.rc` / `resource.h` | Resources (icon, version information) |
-| `version.h` | Version number shared by `mdkobo.exe`, `mdkvr.exe`, and `mdkvulkan.dll` |
+| `version.h` | Version number shared by `mdkobo.exe`, `mdkvr.exe`, `MDKApp.exe`, and `mdkvulkan.dll` |
 | `mdkvulkan\mdkvulkan.cpp` / `.h` | `CMDKVulkan` (DLL, shared with mdkvr): Vulkan device, swapchain (with vertical sync switching), the early and late multiview render passes, and frame recording. The window API (`Init`, `Draw`) draws one view directly into the swapchain images; the VR API (`InitStereo`, `DrawStereo`, used by mdkvr) draws both eyes. The header has no Vulkan types, so that `mdkobo` does not need the Vulkan SDK |
 | `mdkvulkan\mdkscene.cpp` / `.h` | `CMDKScene`: loading the built-in cube and the glTF model (both through `CMDKglTF`) into the shared GPU buffers, textures, the graphics and compute pipelines, culling, the depth pyramid (one for each view), and indirect drawing. Each model can be shown or hidden with `SetModelVisible` |
 | `mdkvulkan\mdkvulkan.rc` / `resource.h` | Resources of the DLL (shaders, version information) |
@@ -401,6 +406,49 @@ These values are constants at the top of the emulation section in `mdkvview.cpp`
 | `mdkvr\mdkvr.cpp` | Entry point (takes the mode and the glTF file names from the command line) and message loop |
 | `mdkvr\mdkvview.cpp` / `.h` | Window, OpenXR instance, session, swapchains and frame loop, eye poses and projection matrices, and emulation mode. It implements `IMDKVulkanCreator` so that `mdkvulkan.dll` creates the Vulkan instance and device through the OpenXR runtime |
 | `mdkvr\mdkvr.rc` / `resource.h` | Resources (icon, version information) |
+
+## MDKApp (node tree viewer)
+
+`MDKApp.exe` shows the same scene as mdkobo, with the node tree of the loaded models on the left side of the window. The tree is a XAML `TreeView` hosted in the Win32 window with [UWP XAML Islands](https://learn.microsoft.com/windows/apps/desktop/modernize/xaml-islands/host-standard-control-with-xaml-islands-cpp) (`Windows.UI.Xaml`, the XAML that comes with Windows), written with C++/WinRT. The 3D view is a child window that `mdkvulkan.dll` draws into, as in mdkobo.
+
+- The tree has one item for each model (`model 0` is the built-in cube, then the files in the order given), with its root nodes under it. Each node shows its index, its name, and its mesh, if any
+- The child items of a node are created when the node is expanded, so that a model with many nodes opens quickly
+- Clicking an item shows it on the line above the tree
+- The 3D view has the same mouse controls and initial view as mdkobo, and plays the first animation of each model in the same way
+- The tree is read from `CMDKglTF`, which `mdkvulkan.dll` loads the models into. Because `CMDKglTF` is a single instance in the process, MDKApp sees the same models as the renderer
+
+Not available yet: selecting a node in the 3D view (or highlighting the objects of a selected node), the keyboard controls and the title bar statistics of mdkobo, and changing the width of the tree.
+
+### Requirements
+
+The same GPU features as mdkobo (see [Requirements](#requirements)), and Windows 10 version 1903 or later, which XAML Islands needs. No runtime has to be installed, other than the Visual C++ runtime that mdkobo also needs.
+
+### Running
+
+```bat
+MDKApp.exe [mode] [model.gltf | model.glb ...]
+```
+
+The arguments are the same as for mdkobo (see [Running](#running)).
+
+| Input | Action |
+| --- | --- |
+| Left drag in the 3D view | Rotate the camera around the target point |
+| Middle drag in the 3D view | Move the target point |
+| Mouse wheel | In the 3D view: move toward or away from the target point. In the tree: scroll |
+| Click in the tree / arrow keys | Select and expand nodes |
+
+The mouse wheel goes to the side that was clicked last.
+
+### Source files
+
+| File | Contents |
+| --- | --- |
+| `MDKApp\MDKApp.cpp` | Entry point, the main window and its menu, the XAML Island with the node tree, the 3D child window, and the message loop. The loop gives keyboard messages to the XAML Island first (`IDesktopWindowXamlSourceNative2::PreTranslateMessage`), and draws a frame when there are no messages |
+| `MDKApp\MDKCamera.cpp` / `.h` | `CMDKCamera`: the mouse controls of the 3D view (the same calculations as `CMDKView` in mdkobo) |
+| `MDKApp\MDKApp.rc` / `Resource.h` | Resources (icons, menu, About dialog, version information) |
+| `MDKApp\app.manifest` | Declares the tested Windows version (`maxversiontested`), which XAML Islands needs |
+| `MDKApp\packages.config` | The C++/WinRT NuGet package |
 
 ## Known limitations
 

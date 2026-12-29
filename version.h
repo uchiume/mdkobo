@@ -1,4 +1,4 @@
-// mdkobo version, shared by mdkobo.exe, mdkvr.exe and mdkvulkan.dll (used by VERSIONINFO in their .rc files)
+// mdkobo version, shared by mdkobo.exe, mdkvr.exe, MDKApp.exe and mdkvulkan.dll (used by VERSIONINFO in their .rc files)
 #pragma once
 
 #define MDKOBO_VERSION_MAJOR    0

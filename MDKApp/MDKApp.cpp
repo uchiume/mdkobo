@@ -6,7 +6,6 @@
 #include <windowsx.h>     // GET_X_LPARAM, GET_Y_LPARAM
 #include <string>
 #include <vector>
-#include <unordered_map>
 #include "MDKApp.h"
 #include "MDKCamera.h"
 #include "../version.h"
@@ -20,6 +19,8 @@
 #include <winrt/windows.ui.xaml.controls.h>
 #include <winrt/Windows.ui.xaml.media.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
+#include <winrt/Windows.UI.Xaml.Data.h>
+#include <winrt/Windows.UI.Xaml.Interop.h>
 
 #include <glm/glm.hpp>
 #include "mdkvulkan.h"
@@ -50,13 +51,89 @@ DesktopWindowXamlSource g_xamlSource{ nullptr };
 Controls::TextBlock g_status{ nullptr };        // ツリーの上の 1 行 (選んだノードなど)
 Controls::TreeView g_tree{ nullptr };
 
-// ツリーの項目が指す glTF のモデルとノード (子は開いたときに作る)
-struct TreeItem
+// ツリーの項目 (TreeViewNode) の Content。項目のテンプレートのチェックボックスが、Binding で
+// Label (表示する文字列) と Visible (表示の状態。チェックを変えると CMDKVulkan の表示を切り替える) を読み書きする。
+// XAML のメタデータのない型なので、ICustomPropertyProvider でプロパティを見せる。
+// TreeView は項目のコントロールを使い回すので、チェックの状態はコントロールではなく、ここから毎回読む
+struct NodeData : winrt::implements<NodeData, Xaml::Data::ICustomPropertyProvider>
 {
     int nModel;                                 // CMDKglTF のモデル番号
     int nNode;                                  // ノードのインデックス (-1 はモデルの項目)
+    winrt::hstring label;
+
+    NodeData(int model, int node, winrt::hstring const& text) : nModel(model), nNode(node), label(text) {}
+
+    bool IsVisible() const
+    {
+        CMDKVulkan* pVulkan = CMDKVulkan::GetInstance();
+        return (nNode < 0) ? pVulkan->IsModelVisible(nModel) : pVulkan->IsNodeVisible(nModel, nNode);
+    }
+    void SetVisible(bool bVisible) const
+    {
+        CMDKVulkan* pVulkan = CMDKVulkan::GetInstance();
+        if (nNode < 0)
+        {
+            pVulkan->SetModelVisible(nModel, bVisible);
+        }
+        else
+        {
+            pVulkan->SetNodeVisible(nModel, nNode, bVisible);
+        }
+    }
+
+    // ICustomPropertyProvider
+    Xaml::Data::ICustomProperty GetCustomProperty(winrt::hstring const& name);
+    Xaml::Data::ICustomProperty GetIndexedProperty(winrt::hstring const&, Xaml::Interop::TypeName const&) { return nullptr; }
+    winrt::hstring GetStringRepresentation() { return label; }
+    Xaml::Interop::TypeName Type() { return { L"MDKApp.NodeData", Xaml::Interop::TypeKind::Custom }; }
 };
-std::unordered_map<void*, TreeItem> g_treeItems; // キーは TreeViewNode の ABI ポインタ
+
+// NodeData のプロパティ 1 つ (Label か Visible)
+struct NodeProperty : winrt::implements<NodeProperty, Xaml::Data::ICustomProperty>
+{
+    bool bVisible;                              // true : Visible (bool、書ける)、false : Label (文字列、読むだけ)
+
+    explicit NodeProperty(bool visible) : bVisible(visible) {}
+
+    Xaml::Interop::TypeName Type() { return bVisible ? winrt::xaml_typename<bool>() : winrt::xaml_typename<winrt::hstring>(); }
+    winrt::hstring Name() { return bVisible ? L"Visible" : L"Label"; }
+    winrt::Windows::Foundation::IInspectable GetValue(winrt::Windows::Foundation::IInspectable const& target)
+    {
+        NodeData* pData = winrt::get_self<NodeData>(target.as<Xaml::Data::ICustomPropertyProvider>());
+        return bVisible ? winrt::box_value(pData->IsVisible()) : winrt::box_value(pData->label);
+    }
+    void SetValue(winrt::Windows::Foundation::IInspectable const& target, winrt::Windows::Foundation::IInspectable const& value)
+    {
+        if (bVisible && value != nullptr)
+        {
+            winrt::get_self<NodeData>(target.as<Xaml::Data::ICustomPropertyProvider>())->SetVisible(winrt::unbox_value<bool>(value));
+        }
+    }
+    winrt::Windows::Foundation::IInspectable GetIndexedValue(winrt::Windows::Foundation::IInspectable const&, winrt::Windows::Foundation::IInspectable const&) { return nullptr; }
+    void SetIndexedValue(winrt::Windows::Foundation::IInspectable const&, winrt::Windows::Foundation::IInspectable const&, winrt::Windows::Foundation::IInspectable const&) {}
+    bool CanWrite() { return bVisible; }
+    bool CanRead() { return true; }
+};
+
+Xaml::Data::ICustomProperty NodeData::GetCustomProperty(winrt::hstring const& name)
+{
+    if (name == L"Visible")
+    {
+        return winrt::make<NodeProperty>(true);
+    }
+    if (name == L"Label")
+    {
+        return winrt::make<NodeProperty>(false);
+    }
+    return nullptr;
+}
+
+// 項目の NodeData
+static NodeData* GetNodeData(Controls::TreeViewNode const& item)
+{
+    auto provider = item.Content().try_as<Xaml::Data::ICustomPropertyProvider>();
+    return provider ? winrt::get_self<NodeData>(provider) : nullptr;
+}
 
 CMDKCamera g_camera;                            // 3D の視点 (3D の子ウィンドウでマウス操作する)
 
@@ -168,7 +245,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     }
 
     pVulkan->Term();
-    g_treeItems.clear();
     g_tree = nullptr;
     g_status = nullptr;
     g_xamlSource.Close();
@@ -286,10 +362,12 @@ bool InitXamlIsland(HWND hWnd)
     g_status.TextTrimming(Xaml::TextTrimming::CharacterEllipsis);
 
     g_tree = Controls::TreeView();
-    // 項目には TreeViewNode の Content (文字列) を表示する (テンプレートが無いと型の名前が表示される)
+    // 項目はチェックボックス (チェックで表示 / 非表示)。テンプレートのデータは TreeViewNode で、その Content が NodeData
+    // (テンプレートが無いと型の名前が表示される)
     g_tree.ItemTemplate(Xaml::Markup::XamlReader::Load(
         L"<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'>"
-        L"<TextBlock Text='{Binding Content}'/></DataTemplate>").as<Xaml::DataTemplate>());
+        L"<CheckBox Content='{Binding Content.Label}' IsChecked='{Binding Content.Visible, Mode=TwoWay}' MinWidth='0'/>"
+        L"</DataTemplate>").as<Xaml::DataTemplate>());
     Controls::Grid::SetRow(g_tree, 1);
 
     grid.Children().Append(g_status);
@@ -328,21 +406,20 @@ static Controls::TreeViewNode CreateNodeItem(CMDKglTF* pglTF, int nModel, int nN
         label += L"  [mesh " + std::to_wstring(node.nMesh) + L"]";
     }
     Controls::TreeViewNode item;
-    item.Content(winrt::box_value(winrt::hstring(label)));
+    item.Content(winrt::make<NodeData>(nModel, nNode, winrt::hstring(label)));
     item.HasUnrealizedChildren(node.nChildCount > 0);
-    g_treeItems[winrt::get_abi(item)] = { nModel, nNode };
     return item;
 }
 
 // 項目の子 (モデルならルートノード、ノードなら子ノード) を作る
 static void RealizeChildren(Controls::TreeViewNode const& item)
 {
-    auto it = g_treeItems.find(winrt::get_abi(item));
-    if (it == g_treeItems.end() || !item.HasUnrealizedChildren())
+    const NodeData* pData = GetNodeData(item);
+    if (pData == nullptr || !item.HasUnrealizedChildren())
     {
         return;
     }
-    const TreeItem treeItem = it->second;
+    const struct { int nModel; int nNode; } treeItem = { pData->nModel, pData->nNode };
     CMDKglTF* pglTF = CMDKglTF::GetInstance();
     pglTF->SelectModel(treeItem.nModel);
     if (treeItem.nNode < 0)
@@ -380,9 +457,8 @@ void BuildNodeTree()
         nNodeCount += pglTF->GetNodeCount();
         std::wstring label = L"model " + std::to_wstring(nModel) + L" (" + std::to_wstring(pglTF->GetNodeCount()) + L" nodes)";
         Controls::TreeViewNode item;
-        item.Content(winrt::box_value(winrt::hstring(label)));
+        item.Content(winrt::make<NodeData>(nModel, -1, winrt::hstring(label)));
         item.HasUnrealizedChildren(pglTF->GetRootNodeCount() > 0);
-        g_treeItems[winrt::get_abi(item)] = { nModel, -1 };
         g_tree.RootNodes().Append(item);
         RealizeChildren(item);
         item.IsExpanded(true);
@@ -394,8 +470,11 @@ void BuildNodeTree()
     });
     g_tree.ItemInvoked([](Controls::TreeView const&, Controls::TreeViewItemInvokedEventArgs const& args)
     {
-        auto item = args.InvokedItem().as<Controls::TreeViewNode>();
-        g_status.Text(L"選択 : " + winrt::unbox_value<winrt::hstring>(item.Content()));
+        const NodeData* pData = GetNodeData(args.InvokedItem().as<Controls::TreeViewNode>());
+        if (pData != nullptr)
+        {
+            g_status.Text(L"選択 : " + pData->label);
+        }
     });
 
     g_status.Text(L"モデル " + winrt::to_hstring(pglTF->GetModelCount()) + L" 個、ノード " + winrt::to_hstring(nNodeCount) + L" 個");

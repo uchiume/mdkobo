@@ -1453,3 +1453,29 @@ bool CMDKVulkan::UpdateAnimation(int nAnimation, double dTime)
 {
 	return m_p->m_pScene != NULL && m_p->m_pScene->UpdateAnimation(nAnimation, dTime);
 }
+
+bool CMDKVulkan::IsModelVisible(int nglTFModel) const
+{
+	return m_p->m_pScene != NULL && m_p->m_pScene->IsModelVisible(m_p->m_pScene->FindModel(nglTFModel));
+}
+
+void CMDKVulkan::SetModelVisible(int nglTFModel, bool bVisible)
+{
+	if (m_p->m_pScene != NULL)
+	{
+		m_p->m_pScene->SetModelVisible(m_p->m_pScene->FindModel(nglTFModel), bVisible);
+	}
+}
+
+bool CMDKVulkan::IsNodeVisible(int nglTFModel, int nNode) const
+{
+	return m_p->m_pScene != NULL && m_p->m_pScene->IsNodeVisible(nglTFModel, nNode);
+}
+
+void CMDKVulkan::SetNodeVisible(int nglTFModel, int nNode, bool bVisible)
+{
+	if (m_p->m_pScene != NULL)
+	{
+		m_p->m_pScene->SetNodeVisible(nglTFModel, nNode, bVisible);
+	}
+}

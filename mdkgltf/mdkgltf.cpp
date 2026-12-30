@@ -386,6 +386,34 @@ namespace
         }
     }
 
+    // JSON の文字列から "key" : true / false を読む (KHR_node_visibility の visible)
+    bool ReadBool(const std::string& json, const char* pszKey, bool* pbValue)
+    {
+        std::string quoted = std::string("\"") + pszKey + "\"";
+        size_t pos = json.find(quoted);
+        if (pos == std::string::npos)
+        {
+            return false;
+        }
+        pos = json.find_first_not_of(" \t\r\n", pos + quoted.size());
+        if (pos == std::string::npos || json[pos] != ':')
+        {
+            return false;
+        }
+        pos = json.find_first_not_of(" \t\r\n", pos + 1);
+        if (pos != std::string::npos && json.compare(pos, 4, "true") == 0)
+        {
+            *pbValue = true;
+            return true;
+        }
+        if (pos != std::string::npos && json.compare(pos, 5, "false") == 0)
+        {
+            *pbValue = false;
+            return true;
+        }
+        return false;
+    }
+
     // KHR_draco_mesh_compression の内容
     struct DracoPrimitive
     {
@@ -1266,7 +1294,7 @@ void CMDKglTF::MDKglTFData::SetMeshViews()
     }
 }
 
-// ノードを読む (変換、子、MSFT_lod、MSFT_screencoverage)。親は子から決める
+// ノードを読む (変換、子、MSFT_lod、MSFT_screencoverage、KHR_node_visibility)。親は子から決める
 void CMDKglTF::MDKglTFData::ReadNodes(const Document& document)
 {
     nodes.resize(document.nodes.Size());
@@ -1335,6 +1363,14 @@ void CMDKglTF::MDKglTFData::ReadNodes(const Document& document)
             {
                 dst.screenCoverages.push_back((float)value);
             }
+        }
+
+        // KHR_node_visibility : visible が false のノードは (子孫も) 描かない。書かれていなければ表示する
+        view.bVisible = true;
+        auto itVisibility = src.extensions.find("KHR_node_visibility");
+        if (itVisibility != src.extensions.end())
+        {
+            ReadBool(itVisibility->second, "visible", &view.bVisible);
         }
     }
     for (size_t i = 0; i < nodes.size(); i++)

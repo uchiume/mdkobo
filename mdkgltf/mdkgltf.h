@@ -166,6 +166,10 @@ struct MDKglTFNode
 	const float* pScreenCoverages;		// (なければ NULL)
 
 	int nSkin;							// skins のインデックス (GetSkin で取得。なければ -1)。nMesh の頂点を、このノードではなく skin の joint で動かす
+
+	// KHR_node_visibility の visible (書かれていなければ true)。false なら、このノードと子孫のメッシュを描かない
+	// (子孫が true でも描かない)。MSFT_lod の LOD ノードは、元のノードの子孫として扱う
+	bool bVisible;
 };
 
 // glTF の skin。頂点の joint の番号 n は pJoints[n] のノードを指す。

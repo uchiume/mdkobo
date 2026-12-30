@@ -81,6 +81,7 @@ struct MDKDrawItem
 	// スキン : スキン付きの形状 (CMDKScene::m_skinShapes のインデックス)。スキンがなければ -1。
 	// スキン付きの物体は skin.comp が動かした頂点 (glTF のモデル座標) を描くので、Model はシーンの配置だけ
 	int nSkinShape;
+	int nNode;							// この物体の glTF のノード (ノード単位の表示の切り替えに使う)
 };
 
 // スキン付きの形状 1 つ (glTF の頂点データと skin の組み合わせ)。ポーズが変わると skin.comp がこの頂点を動かして、
@@ -117,6 +118,12 @@ struct MDKModel
 	int nglTFModel;
 	int nAnimationCount;				// glTF のアニメーションの数 (動く物体がなければ 0)
 	std::vector<uint32_t> skinJointFirst;	// glTF の skin -> m_jointMatrices の中の joint 0 の位置 (使えない skin は UINT32_MAX)
+
+	// ノード単位の表示 (KHR_node_visibility と SetNodeVisible)。glTF のノードの数だけある。
+	// 表示するのは、ノード自身とたどってきた親 (MSFT_lod の LOD ノードは元のノード) がすべて表示のとき
+	std::vector<bool> nodeVisible;			// ノード自身の表示の状態
+	std::vector<int> nodeParent;			// たどってきた親 (ルートとたどらなかったノードは -1)
+	std::vector<int> nodeOrder;				// たどった順 (親が子より先)
 };
 
 // テクスチャごとにまとめた間接描画コマンドの範囲 (テクスチャごとに vkCmdDrawIndexedIndirect を呼ぶ)
@@ -227,6 +234,13 @@ public:
 	bool GetVisibleBounds(glm::vec3* pMin, glm::vec3* pMax) const;
 	void SetModelVisible(int nModel, bool bVisible);
 
+	// ノード単位の表示の切り替え。nglTFModel は CMDKglTF の中のモデルの番号、nNode は glTF のノード。
+	// 初めはファイルの KHR_node_visibility の値 (なければ表示)。非表示のノードは子孫も描かない (子孫の状態は変えない)
+	bool IsNodeVisible(int nglTFModel, int nNode) const;
+	void SetNodeVisible(int nglTFModel, int nNode, bool bVisible);
+	// nglTFModel を読んだモデルの番号 (MDKModelType)。なければ -1
+	int FindModel(int nglTFModel) const;
+
 	// アニメーション。モデルごとのアニメーションの数の最大 (アニメーションがなければ 0)
 	int GetAnimationCount() const;
 	// 各モデルのアニメーション nAnimation を、再生開始から dTime 秒の姿勢にする (モデルごとに、そのアニメーションの長さで繰り返す)。
@@ -271,6 +285,14 @@ private:
 	std::vector<MDKBatch> m_batches;			// 不透明の物体
 	std::vector<MDKTransparentDraw> m_transparentDraws;	// 半透明の物体 (Draw で奥から順に並べ替える)
 	uint32_t m_nObjectCount;
+
+	// ノード単位の表示。物体ごとの (モデルの番号, ノード) と、非表示の物体のビット (物体 i はワード i / 32 のビット i % 32)。
+	// ビットはメインメモリのバッファに置いてマップしたまま、変わったら BeginFrame で書き、カリングの compute シェーダーが読む
+	std::vector<std::pair<int, int>> m_objectNodes;
+	std::vector<uint32_t> m_hiddenBits;
+	MDKBuffer m_hiddenBuffer;
+	void* m_pHiddenBuffer;
+	bool m_bHiddenChanged;
 
 	// アニメーション (全モデルの分)
 	int m_nAnimationCount;						// モデルごとのアニメーションの数の最大
@@ -336,6 +358,7 @@ private:
 	void UpdateSkinMatrices(int nModel);
 	void UpdateSkinBounds(MDKSkinShape& shape) const;
 	bool BuildGPUScene();
+	void UpdateHiddenBits();
 	bool CreateSkinning();
 	void Skin(VkCommandBuffer commandBuffer);
 	bool CreateLightBuffer();

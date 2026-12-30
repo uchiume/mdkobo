@@ -16,6 +16,7 @@ This repository also contains [mdkvr](#mdkvr-vr-viewer), a VR viewer built with 
 - glTF 2.0 models (`.gltf` and `.glb`), loaded by the `mdkgltf` DLL with the [Microsoft glTF SDK](https://github.com/microsoft/glTF-SDK)
   - Reads meshes (positions, normals, `TEXCOORD_0`, indices), materials, and the node hierarchy
   - Reads node-level `MSFT_lod` (the `ids` of the lower LOD nodes and the `MSFT_screencoverage` values in `extras`)
+  - Reads [`KHR_node_visibility`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_node_visibility): a node with `"visible": false` is not drawn, and neither are its descendants, even those with `"visible": true`. A node without the extension is visible. The extension is only read; files are not written. In MDKApp, nodes can also be shown and hidden while running (see [MDKApp](#mdkapp-node-tree-viewer))
   - Triangle strips and fans are converted to triangle lists
   - Reads meshes compressed with `KHR_draco_mesh_compression` (decoded with [Draco](https://github.com/google/draco)). The decoded vertices are in Draco's order, and triangles that the encoder removed (degenerate triangles) are not restored
   - Vertex data and indices shared by several primitives are read once and uploaded to the GPU once
@@ -419,6 +420,8 @@ These values are constants at the top of the emulation section in `mdkvview.cpp`
 - The tree has one item for each model (`model 0` is the built-in cube, then the files in the order given), with its root nodes under it. Each node shows its index, its name, and its mesh, if any
 - The child items of a node are created when the node is expanded, so that a model with many nodes opens quickly
 - Clicking an item shows it on the line above the tree
+- Each item has a check box that shows or hides it while running. The check box of a model shows or hides the whole model. The check box of a node starts with the node's `KHR_node_visibility` value (checked when the file does not have it). As in `KHR_node_visibility`, clearing the check box of a node also hides its descendants, but their own check boxes do not change: when the node is checked again, each descendant goes back to its own state. A node with `MSFT_lod` hides its LOD nodes with it (the LOD nodes are not in the tree, because they are not part of the scene hierarchy)
+- The renderer hides the objects of hidden nodes in the culling compute shader (`cull.comp`), with one bit per object, so that hiding nodes does not rebuild the scene. The API is `CMDKVulkan::SetNodeVisible` and `SetModelVisible`
 - The 3D view has the same mouse controls and initial view as mdkobo, and plays the first animation of each model in the same way
 - The tree is read from `CMDKglTF`, which `mdkvulkan.dll` loads the models into. Because `CMDKglTF` is a single instance in the process, MDKApp sees the same models as the renderer
 
@@ -442,6 +445,7 @@ The arguments are the same as for mdkobo (see [Running](#running)).
 | Middle drag in the 3D view | Move the target point |
 | Mouse wheel | In the 3D view: move toward or away from the target point. In the tree: scroll |
 | Click in the tree / arrow keys | Select and expand nodes |
+| Check box in the tree | Show or hide the model or the node (and its descendants) |
 
 The mouse wheel goes to the side that was clicked last.
 
@@ -461,7 +465,8 @@ The mouse wheel goes to the side that was clicked last.
 - All textures use the same sampler (linear, repeat); the glTF `samplers` are not used. JPEG images and the `MSFT_texture_dds` extension are not supported (a DDS file can be referenced directly from `uri`).
 - glTF primitives without normals are drawn with ambient light only.
 - glTF points and lines are not drawn. Morph targets and cameras are not supported. Skins use only `JOINTS_0` and `WEIGHTS_0` (`JOINTS_1` and `WEIGHTS_1` are ignored).
-- Models can be shown or hidden only at startup (with the mode argument). There is no key or menu to switch them while running.
+- In mdkobo and mdkvr, models can be shown or hidden only at startup (with the mode argument), and nodes only with `KHR_node_visibility` in the file. There is no key or menu to switch them while running (MDKApp has check boxes in its tree). `KHR_animation_pointer`, which can animate `visible`, is not supported.
+- The camera fit at startup (and the model bounds) includes nodes hidden with `KHR_node_visibility`.
 - Texture mipmaps are not generated (DDS textures use the mipmaps in the file).
 - The light is fixed in the code: one directional light (from the upper front in the initial view) and ambient light. The shader also supports point and spot lights with the parameters of `KHR_lights_punctual` (`CMDKVulkan::SetLights`), but lights in glTF files are not read yet.
 - `MSFT_lod` on materials is not supported. When an LOD level replaces a whole subtree, an `MSFT_lod` on a node inside it (nested LODs) is ignored, and that node is drawn with its LOD 0.

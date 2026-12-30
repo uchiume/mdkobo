@@ -184,6 +184,16 @@ public:
 	// 毎フレームではなく決めた間隔で呼ぶとよい
 	bool UpdateAnimation(int nAnimation, double dTime);
 
+	// モデルとノード単位の表示の切り替え。nglTFModel は CMDKglTF の中のモデルの番号 (0 番はリソースの立方体、
+	// 1 番から読んだ glTF ファイル。CMDKglTF::SelectModel の番号)、nNode は glTF のノードのインデックス。
+	// ノードの表示の初めの値はファイルの KHR_node_visibility (なければ表示)。
+	// 非表示のノードは子孫 (MSFT_lod の LOD ノードも) を描かない。子孫の表示の状態は変えない。
+	// 次の Draw / DrawStereo から反映する。シーンを読み込んだ後に呼ぶ
+	bool IsModelVisible(int nglTFModel) const;
+	void SetModelVisible(int nglTFModel, bool bVisible);
+	bool IsNodeVisible(int nglTFModel, int nNode) const;
+	void SetNodeVisible(int nglTFModel, int nNode, bool bVisible);
+
 private:
 	CMDKVulkan(void);
 	CMDKVulkan(const CMDKVulkan&) = delete;

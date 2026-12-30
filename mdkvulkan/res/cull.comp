@@ -106,6 +106,12 @@ layout(std140, binding = 6) uniform CullUniforms {
 	vec4 OcclusionDepth;
 };
 
+// Objects hidden per node (KHR_node_visibility, or switched off in the node tree):
+// bit (i % 32) of word (i / 32) is 1 when object i is hidden. Written by the CPU when it changes
+layout(std430, binding = 7) readonly buffer Hidden {
+	uint hiddenBits[];
+};
+
 #define znear OcclusionDepth.x
 #define zfar OcclusionDepth.y
 #define viewCount uint(OcclusionDepth.z)
@@ -280,7 +286,7 @@ void main()
 	}
 
 	ObjectData object = objects[i];
-	bool modelShown = (modelMask & (1u << object.Draw.z)) != 0u;
+	bool modelShown = (modelMask & (1u << object.Draw.z)) != 0u && (hiddenBits[i / 32u] & (1u << (i % 32u))) == 0u;
 	bool lodSelected = isLodSelected(object);
 	bool inFrustum = frustumEnabled == 0u || isInFrustum(object.Sphere);
 	// The early pass also skips the objects that left the frustum or whose LOD level is no longer

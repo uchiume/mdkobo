@@ -274,6 +274,9 @@ CMDKScene::CMDKScene()
 	, m_statsBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_pStats(NULL)
 	, m_nObjectCount(0)
+	, m_hiddenBuffer({ VK_NULL_HANDLE, VK_NULL_HANDLE })
+	, m_pHiddenBuffer(NULL)
+	, m_bHiddenChanged(false)
 	, m_nAnimationCount(0)
 	, m_animationStaging({ VK_NULL_HANDLE, VK_NULL_HANDLE })
 	, m_pAnimationStaging(NULL)
@@ -506,6 +509,63 @@ void CMDKScene::SetModelVisible(int nModel, bool bVisible)
 		return;
 	}
 	m_models[nModel].bVisible = bVisible;
+}
+
+int CMDKScene::FindModel(int nglTFModel) const
+{
+	for (int i = 0; i < (int)m_models.size(); i++)
+	{
+		if (m_models[i].bLoaded && m_models[i].nglTFModel == nglTFModel && nglTFModel >= 0)
+		{
+			return i;
+		}
+	}
+	return -1;
+}
+
+bool CMDKScene::IsNodeVisible(int nglTFModel, int nNode) const
+{
+	int nModel = FindModel(nglTFModel);
+	return nModel >= 0 && nNode >= 0 && nNode < (int)m_models[nModel].nodeVisible.size() && m_models[nModel].nodeVisible[nNode];
+}
+
+// 非表示の物体のビットは次の BeginFrame で作り直すので、フレームの間ならいつ呼んでもよい
+void CMDKScene::SetNodeVisible(int nglTFModel, int nNode, bool bVisible)
+{
+	int nModel = FindModel(nglTFModel);
+	if (nModel < 0 || nNode < 0 || nNode >= (int)m_models[nModel].nodeVisible.size() || m_models[nModel].nodeVisible[nNode] == bVisible)
+	{
+		return;
+	}
+	m_models[nModel].nodeVisible[nNode] = bVisible;
+	m_bHiddenChanged = true;
+}
+
+// ノードの表示の状態から、非表示の物体のビットを作り直す。
+// 表示するノードは、ノード自身とたどってきた親がすべて表示のもの (KHR_node_visibility と同じく、非表示のノードの子孫は描かない)
+void CMDKScene::UpdateHiddenBits()
+{
+	std::vector<std::vector<bool>> shown(m_models.size());
+	for (size_t m = 0; m < m_models.size(); m++)
+	{
+		const MDKModel& model = m_models[m];
+		shown[m].assign(model.nodeVisible.size(), false);
+		for (int nNode : model.nodeOrder)
+		{
+			int nParent = model.nodeParent[nNode];
+			shown[m][nNode] = model.nodeVisible[nNode] && (nParent < 0 || shown[m][nParent]);
+		}
+	}
+	std::fill(m_hiddenBits.begin(), m_hiddenBits.end(), 0u);
+	for (size_t i = 0; i < m_objectNodes.size(); i++)
+	{
+		const std::vector<bool>& modelShown = shown[m_objectNodes[i].first];
+		int nNode = m_objectNodes[i].second;
+		if (nNode >= 0 && nNode < (int)modelShown.size() && !modelShown[nNode])
+		{
+			m_hiddenBits[i / 32] |= 1u << (i % 32);
+		}
+	}
 }
 
 bool CMDKScene::IsOcclusionCullingSupported() const
@@ -896,6 +956,9 @@ bool CMDKScene::LoadModel(int nModel, const TCHAR* pszFile, bool bResource)
 	model.items.clear();
 	model.bLoaded = false;
 	model.nglTFModel = -1;
+	model.nodeVisible.clear();
+	model.nodeParent.clear();
+	model.nodeOrder.clear();
 	model.skinJointFirst.clear();
 	m_skinShapes.resize(nShapes);
 	m_skinSource.resize(nSource);
@@ -1093,6 +1156,7 @@ bool CMDKScene::LoadglTFModel(int nModel)
 		int nNode;
 		int nLodGroup;			// LOD グループの番号 (入っていなければ -1)
 		int nLodLevel;
+		int nParent;			// たどってきた親 (子ノードは親、LOD ノードは元のノード。ルートは -1)
 	};
 	struct LodGroup
 	{
@@ -1107,9 +1171,21 @@ bool CMDKScene::LoadglTFModel(int nModel)
 	std::vector<StackEntry> stack;
 	for (int i = pglTF->GetRootNodeCount() - 1; i >= 0; i--)
 	{
-		stack.push_back({ pglTF->GetRootNode(i), -1, 0 });
+		stack.push_back({ pglTF->GetRootNode(i), -1, 0, -1 });
 	}
 	std::vector<bool> visited(pglTF->GetNodeCount(), false);
+	// ノード単位の表示 : 初めはファイルの KHR_node_visibility の値。たどった親と順番を覚えておく
+	std::vector<bool> nodeVisible(pglTF->GetNodeCount(), true);
+	std::vector<int> nodeParent(pglTF->GetNodeCount(), -1);
+	std::vector<int> nodeOrder;
+	for (int i = 0; i < pglTF->GetNodeCount(); i++)
+	{
+		MDKglTFNode node;
+		if (pglTF->GetNode(i, &node))
+		{
+			nodeVisible[i] = node.bVisible;
+		}
+	}
 	while (!stack.empty())
 	{
 		StackEntry entry = stack.back();
@@ -1121,6 +1197,8 @@ bool CMDKScene::LoadglTFModel(int nModel)
 			continue;
 		}
 		visited[nNode] = true;
+		nodeParent[nNode] = entry.nParent;
+		nodeOrder.push_back(nNode);
 
 		// 子ノードを入れる LOD グループ (メッシュだけの置き換えでは、このノードの LOD グループに入れない)
 		int nChildLodGroup = entry.nLodGroup;
@@ -1142,14 +1220,14 @@ bool CMDKScene::LoadglTFModel(int nModel)
 				{
 					bMeshOnly = false;
 				}
-				stack.push_back({ node.pLods[nLevel - 1], entry.nLodGroup, nLevel });
+				stack.push_back({ node.pLods[nLevel - 1], entry.nLodGroup, nLevel, nNode });
 			}
 			nChildLodGroup = bMeshOnly ? -1 : entry.nLodGroup;
 			nChildLodLevel = 0;
 		}
 		for (int c = (int)node.nChildCount - 1; c >= 0; c--)
 		{
-			stack.push_back({ node.pChildren[c], nChildLodGroup, nChildLodLevel });
+			stack.push_back({ node.pChildren[c], nChildLodGroup, nChildLodLevel, nNode });
 		}
 
 		MDKglTFMesh mesh;
@@ -1240,6 +1318,7 @@ bool CMDKScene::LoadglTFModel(int nModel)
 			item.vLocalMin = info.vMin;
 			item.vLocalMax = info.vMax;
 			item.Lod = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+			item.nNode = nNode;
 			items.push_back(item);
 			itemGroups.push_back(entry.nLodGroup);
 			itemLevels.push_back(entry.nLodLevel);
@@ -1307,6 +1386,9 @@ bool CMDKScene::LoadglTFModel(int nModel)
 	m_vertexData.insert(m_vertexData.end(), vertices.begin(), vertices.end());
 	m_indexData.insert(m_indexData.end(), indices.begin(), indices.end());
 	pModel->items = items;
+	pModel->nodeVisible = nodeVisible;
+	pModel->nodeParent = nodeParent;
+	pModel->nodeOrder = nodeOrder;
 	pModel->vMin = modelMin;
 	pModel->vMax = modelMax;
 	pModel->bLoaded = true;
@@ -1536,6 +1618,7 @@ bool CMDKScene::BuildGPUScene()
 	m_animatedObjects.clear();
 	m_animatedTransforms.clear();
 	m_transparentAnimated.clear();
+	m_objectNodes.clear();
 	for (uint32_t g = 0; g < (uint32_t)groups.size(); g++)
 	{
 		DrawGroup& group = groups[g];
@@ -1558,6 +1641,7 @@ bool CMDKScene::BuildGPUScene()
 				m_animatedTransforms.push_back({ object.M, object.BaseColor, object.Sphere });
 			}
 			objects.push_back(object);
+			m_objectNodes.push_back(std::make_pair((int)object.Draw.z, item.nNode));
 		}
 		VkDrawIndexedIndirectCommand& command = commands[g];
 		command.indexCount = group.nIndexCount;
@@ -1656,6 +1740,19 @@ bool CMDKScene::BuildGPUScene()
 	{
 		return false;
 	}
+
+	// 非表示の物体のビット (ノード単位の表示)。カリングの compute シェーダーが毎フレーム読むが小さいので、
+	// メインメモリに置いてマップしたままにし、変わったら BeginFrame で書く
+	m_hiddenBits.assign((m_nObjectCount + 31) / 32, 0u);
+	UpdateHiddenBits();
+	if (!CreateBuffer(m_hiddenBits.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_hiddenBits.data(), &m_hiddenBuffer.buffer, &m_hiddenBuffer.memory)
+		|| vkMapMemory(m_context.device, m_hiddenBuffer.memory, 0, VK_WHOLE_SIZE, 0, &m_pHiddenBuffer) != VK_SUCCESS)
+	{
+		m_pHiddenBuffer = NULL;
+		return false;
+	}
+	m_bHiddenChanged = false;
 
 	// 前のフレームで見えていたか。最初は 0 なので、最初のフレームは late パスですべて判定する
 	std::vector<uint32_t> visibility(m_nObjectCount, 0);
@@ -2251,9 +2348,9 @@ void CMDKScene::EndOneTimeCommands(VkCommandBuffer commandBuffer)
 bool CMDKScene::CreateComputePipelines()
 {
 	// cull.comp : 0 物体データ, 1 間接描画コマンド, 2 見えていたか, 3 統計, 4 深度ピラミッド, 5 インスタンスの物体番号,
-	//            6 CullUniforms
-	VkDescriptorSetLayoutBinding cullBindings[7] = {};
-	for (uint32_t i = 0; i < 7; i++)
+	//            6 CullUniforms, 7 非表示の物体のビット
+	VkDescriptorSetLayoutBinding cullBindings[8] = {};
+	for (uint32_t i = 0; i < 8; i++)
 	{
 		cullBindings[i].binding = i;
 		cullBindings[i].descriptorType = (i == 4) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
@@ -2263,7 +2360,7 @@ bool CMDKScene::CreateComputePipelines()
 	}
 	VkDescriptorSetLayoutCreateInfo setLayoutInfo = {};
 	setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	setLayoutInfo.bindingCount = 7;
+	setLayoutInfo.bindingCount = 8;
 	setLayoutInfo.pBindings = cullBindings;
 	if (vkCreateDescriptorSetLayout(m_context.device, &setLayoutInfo, NULL, &m_cullSetLayout) != VK_SUCCESS)
 	{
@@ -2469,7 +2566,7 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 	VkDescriptorPoolSize poolSizes[4] = {
 		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nMipViews + MDK_PASS_COUNT },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nMipViews },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * MDK_PASS_COUNT },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * MDK_PASS_COUNT },
 		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, MDK_PASS_COUNT },
 	};
 	VkDescriptorPoolCreateInfo poolInfo = {};
@@ -2530,7 +2627,7 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 			return false;
 		}
 
-		VkDescriptorBufferInfo bufferInfos[7] = {
+		VkDescriptorBufferInfo bufferInfos[8] = {
 			{ m_objectBuffer.buffer, 0, VK_WHOLE_SIZE },
 			{ m_indirectBuffers[nPass].buffer, 0, VK_WHOLE_SIZE },
 			{ m_visibilityBuffer.buffer, 0, VK_WHOLE_SIZE },
@@ -2538,10 +2635,11 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 			{ VK_NULL_HANDLE, 0, 0 },	// 4 は深度ピラミッド
 			{ m_instanceBuffer.buffer, 0, VK_WHOLE_SIZE },
 			{ m_cullUniformBuffer.buffer, 0, sizeof(CullUniforms) },
+			{ m_hiddenBuffer.buffer, 0, VK_WHOLE_SIZE },
 		};
 		VkDescriptorImageInfo pyramidInfo = { m_reduceSampler, m_pyramidView, VK_IMAGE_LAYOUT_GENERAL };
-		VkWriteDescriptorSet writes[7] = {};
-		for (uint32_t i = 0; i < 7; i++)
+		VkWriteDescriptorSet writes[8] = {};
+		for (uint32_t i = 0; i < 8; i++)
 		{
 			writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 			writes[i].dstSet = m_cullSets[nPass];
@@ -2558,7 +2656,7 @@ bool CMDKScene::CreateDepthPyramid(VkExtent2D extent)
 				writes[i].pImageInfo = &pyramidInfo;
 			}
 		}
-		vkUpdateDescriptorSets(device, 7, writes, 0, NULL);
+		vkUpdateDescriptorSets(device, 8, writes, 0, NULL);
 	}
 
 	return true;
@@ -2609,6 +2707,15 @@ void CMDKScene::BeginFrame(VkCommandBuffer commandBuffer)
 		0, 1, &barrier, 0, NULL, 0, NULL);
 
 	vkCmdFillBuffer(commandBuffer, m_statsBuffer.buffer, 0, VK_WHOLE_SIZE, 0);
+
+	// ノード単位の表示が変わったら、非表示の物体のビットを書く。フェンスを待った後なので、GPU はこのバッファを使っていない
+	// (マップしたメモリへの書き込みは、vkQueueSubmit で GPU から見えるようになる)
+	if (m_bHiddenChanged && m_pHiddenBuffer != NULL)
+	{
+		UpdateHiddenBits();
+		memcpy(m_pHiddenBuffer, m_hiddenBits.data(), m_hiddenBits.size() * sizeof(uint32_t));
+		m_bHiddenChanged = false;
+	}
 
 	// アニメーションで変わった物体データ。フェンスを待った後なので、GPU は送るためのバッファを使っていない
 	if (m_bAnimationChanged && m_pAnimationStaging != NULL)
@@ -2956,6 +3063,15 @@ void CMDKScene::Term()
 	}
 	DestroyBuffer(&m_visibilityBuffer);
 	DestroyBuffer(&m_statsBuffer);
+	if (m_pHiddenBuffer != NULL)
+	{
+		vkUnmapMemory(device, m_hiddenBuffer.memory);
+		m_pHiddenBuffer = NULL;
+	}
+	DestroyBuffer(&m_hiddenBuffer);
+	m_objectNodes.clear();
+	m_hiddenBits.clear();
+	m_bHiddenChanged = false;
 	if (m_pAnimationStaging != NULL)
 	{
 		vkUnmapMemory(device, m_animationStaging.memory);

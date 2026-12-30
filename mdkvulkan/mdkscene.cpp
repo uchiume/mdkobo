@@ -1080,9 +1080,14 @@ bool CMDKScene::LoadglTFModel(int nModel)
 
 	// シーンのルートからノードをたどり、メッシュを持つノードの primitive を描画の単位にする。
 	// MSFT_lod のノード (extras に MSFT_screencoverage があるもの) は LOD グループにする。
-	// LOD 0 はそのノードと子孫、LOD 1, 2, ... は ids のノードと子孫で、元のノードと入れ替えて描く。
-	// LOD のレベルの数は「LOD ノードの数 + 1」と「MSFT_screencoverage の値の数」の小さい方。
-	// LOD グループの中にある MSFT_lod は使わない (LOD 0 だけを描く)
+	// MSFT_lod の仕様は LOD ノードの子の扱いを決めていないので、LOD ノードに子があるかどうかで次のどちらかにする
+	//   部分木の置き換え (LOD ノードに子があるか、元のノードにメッシュがないとき。Babylon.js と同じ) :
+	//     LOD 0 はそのノードと子孫、LOD 1, 2, ... は ids のノードと子孫で、元のノードと入れ替えて描く。
+	//     LOD グループの中にある MSFT_lod は使わない (LOD 0 だけを描く)
+	//   メッシュだけの置き換え (元のノードにメッシュがあり、どの LOD ノードにも子がないとき。mdklod の出力) :
+	//     LOD 0 はそのノードのメッシュ、LOD 1, 2, ... は ids のノードのメッシュ。
+	//     子ノードは LOD グループに入れずに描き、子ノードの MSFT_lod はそれぞれ別の LOD グループにする
+	// LOD のレベルの数は「LOD ノードの数 + 1」と「MSFT_screencoverage の値の数」の小さい方
 	struct StackEntry
 	{
 		int nNode;
@@ -1117,6 +1122,9 @@ bool CMDKScene::LoadglTFModel(int nModel)
 		}
 		visited[nNode] = true;
 
+		// 子ノードを入れる LOD グループ (メッシュだけの置き換えでは、このノードの LOD グループに入れない)
+		int nChildLodGroup = entry.nLodGroup;
+		int nChildLodLevel = entry.nLodLevel;
 		if (entry.nLodGroup < 0 && node.nLodCount > 0 && node.nScreenCoverageCount > 0)
 		{
 			// 新しい LOD グループ。このノードが LOD 0 で、LOD 1, 2, ... のノードは後でたどる
@@ -1126,14 +1134,22 @@ bool CMDKScene::LoadglTFModel(int nModel)
 			entry.nLodGroup = (int)lodGroups.size();
 			entry.nLodLevel = 0;
 			lodGroups.push_back(group);
+			bool bMeshOnly = node.nMesh >= 0;	// メッシュのないノードの LOD は、子孫をまとめて置き換えるもの
 			for (int nLevel = (int)nLevels - 1; nLevel >= 1; nLevel--)
 			{
+				MDKglTFNode lod;
+				if (pglTF->GetNode(node.pLods[nLevel - 1], &lod) && lod.nChildCount > 0)
+				{
+					bMeshOnly = false;
+				}
 				stack.push_back({ node.pLods[nLevel - 1], entry.nLodGroup, nLevel });
 			}
+			nChildLodGroup = bMeshOnly ? -1 : entry.nLodGroup;
+			nChildLodLevel = 0;
 		}
 		for (int c = (int)node.nChildCount - 1; c >= 0; c--)
 		{
-			stack.push_back({ node.pChildren[c], entry.nLodGroup, entry.nLodLevel });
+			stack.push_back({ node.pChildren[c], nChildLodGroup, nChildLodLevel });
 		}
 
 		MDKglTFMesh mesh;

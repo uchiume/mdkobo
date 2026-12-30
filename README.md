@@ -237,7 +237,12 @@ For example, a model with 64 million vertices needs a 1.91 GiB vertex buffer (32
 
 ### Level of detail (MSFT_lod)
 
-Nodes with the [`MSFT_lod`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Vendor/MSFT_lod) extension are drawn with the level of detail that fits their size on the screen. The node with the extension is LOD 0 (the most detailed level), and the nodes in its `ids` are LOD 1, 2, and so on. Each LOD node is drawn in place of the original node: under the same parent, with its own transform and its own children. The LOD nodes themselves are not part of the scene hierarchy.
+Nodes with the [`MSFT_lod`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Vendor/MSFT_lod) extension are drawn with the level of detail that fits their size on the screen. The node with the extension is LOD 0 (the most detailed level), and the nodes in its `ids` are LOD 1, 2, and so on. The LOD nodes themselves are not part of the scene hierarchy. Each LOD node is drawn under the same parent as the original node, with its own transform. The specification does not say what happens to the children, so one of these two ways is used:
+
+| Case | What an LOD node replaces | Typical source |
+| --- | --- | --- |
+| An LOD node has children, or the original node has no mesh | The original node and all its descendants. The LOD node is drawn with its own children. An `MSFT_lod` inside the replaced subtree is not used | Babylon.js samples |
+| The original node has a mesh, and none of its LOD nodes has children | Only the mesh of the original node. Its children are drawn as usual, and their own `MSFT_lod` switch separately | [mdklod](https://github.com/uchiume/mdklod) output |
 
 The levels are switched by the `MSFT_screencoverage` values in the node's `extras`, as in the example of the specification. With the values `[0.5, 0.2, 0.01]`, LOD 0 is drawn when the screen coverage is 0.5 or more, LOD 1 from 0.2 to 0.5, LOD 2 from 0.01 to 0.2, and nothing below 0.01. A value of 0 as the last value means that the last level is always drawn. The number of levels is the smaller of the number of LOD nodes plus one and the number of values. A node without `MSFT_screencoverage` is drawn with LOD 0 only, as by a viewer that does not support the extension.
 
@@ -245,7 +250,7 @@ The specification does not define the screen coverage, so it is computed as in B
 
 The selection runs in the culling compute shader for every object, before the frustum and occlusion tests, in both the early and the late pass. Objects of a level that is not selected are counted as `other LOD` in the title bar. The `L` key turns the switching off to compare with LOD 0.
 
-Tested with the `MSFT_lod` samples of Babylon.js (`msft-lod.gltf`, `MSFT_lod_test.gltf`, and `MSFT_lod_complex_hierarchy.gltf`): the levels switch when zooming in and out, and LOD nodes with child hierarchies are drawn in place of the original node.
+Tested with the `MSFT_lod` samples of Babylon.js (`msft-lod.gltf`, `MSFT_lod_test.gltf`, and `MSFT_lod_complex_hierarchy.gltf`): the levels switch when zooming in and out, and LOD nodes with child hierarchies are drawn in place of the original node. Files made by mdklod were tested too, including a mesh node with a mesh child, where both nodes switch their own levels.
 
 ### Frustum culling
 
@@ -302,7 +307,7 @@ If a glTF file has animations, its first one is played in a loop, from its first
 - `translation`, `rotation`, and `scale` are animated, with `STEP`, `LINEAR` (spherical linear interpolation for rotations), and `CUBICSPLINE` interpolation. Morph target `weights` are not animated. Nodes written with a `matrix`, which glTF does not allow to animate, are animated too: when an animation targets one, its matrix is split into translation, rotation, and scale when the model is loaded (a shear, if any, is lost).
 - The pose is updated at a fixed rate of 20 updates per second, while the frames are still drawn at the full frame rate. When at least 0.05 seconds have passed since the last update, the pose at the current time is computed. Otherwise nothing is done, and the frame is drawn with the previous pose.
 - Only the objects that can move are updated: the objects of the animated nodes and of their descendants, which are found when the model is loaded. Their model matrices and bounding spheres are computed on the CPU (`CMDKglTF::ApplyAnimation` and `CMDKScene::UpdateAnimation`), and copied into the per-object storage buffer at the start of the next frame. Frames without an update copy nothing.
-- The LOD nodes of an animated `MSFT_lod` node move with it, but the bounding sphere used to select the level stays where it was when the model was loaded. The view fitted to the model at startup does not follow the animation either.
+- LOD nodes move when an ancestor of the original node is animated. When the original node itself is animated, its LOD nodes move only if the animation also targets them (mdklod adds these channels). The bounding sphere used to select the level stays where it was when the model was loaded. The view fitted to the model at startup does not follow the animation either.
 
 #### Skins
 
@@ -459,7 +464,7 @@ The mouse wheel goes to the side that was clicked last.
 - Models can be shown or hidden only at startup (with the mode argument). There is no key or menu to switch them while running.
 - Texture mipmaps are not generated (DDS textures use the mipmaps in the file).
 - The light is fixed in the code: one directional light (from the upper front in the initial view) and ambient light. The shader also supports point and spot lights with the parameters of `KHR_lights_punctual` (`CMDKVulkan::SetLights`), but lights in glTF files are not read yet.
-- `MSFT_lod` on materials is not supported. `MSFT_lod` on a node inside an LOD level (nested LODs) is ignored, and that node is drawn with its LOD 0.
+- `MSFT_lod` on materials is not supported. When an LOD level replaces a whole subtree, an `MSFT_lod` on a node inside it (nested LODs) is ignored, and that node is drawn with its LOD 0.
 - LOD levels switch at the exact screen coverage values, without hysteresis, so an object near a threshold may switch back and forth while the camera moves.
 - Every combination of geometry and texture has its own indirect draw command, and commands whose instances are all culled are issued with `instanceCount = 0`. The commands are not compacted (for example with `vkCmdDrawIndexedIndirectCount`).
 
